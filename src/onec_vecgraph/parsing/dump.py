@@ -7,8 +7,10 @@ from pathlib import Path
 
 from lxml import etree
 
+from .._native import native as _native
 from ..progress import Progress
 from . import objects as obj_parser
+from ._rust_bridge import meta_object_from_dict
 from .dumpinfo import parse_dump_info
 from .model import ConfigPart, MetaObject, ParsedConfig
 from .ns import MD, first_child_element, q, synonym, text
@@ -168,6 +170,19 @@ def _parse_object_file(
 def _parse_into(parsed: ParsedConfig, refs: list[tuple[str, Path, Path, str, str | None]],
                 progress_label: str | None = None) -> None:
     prog = Progress(len(refs), progress_label, unit="объектов", rate_word="объект/с") if progress_label else None
+    if (mod := _native()) is not None and refs:
+        parsed.files_seen += len(refs)
+        items = [
+            ("configurator", fqn, str(xml), str(object_dir), config_id, version)
+            for fqn, xml, object_dir, config_id, version in refs
+        ]
+        dicts, errs = mod.parse_objects_batch(items)
+        parsed.objects.extend(meta_object_from_dict(d) for d in dicts)
+        parsed.errors.extend(errs)
+        if prog:
+            prog.advance(len(refs))
+            prog.finish()
+        return
     for fqn, xml, object_dir, config_id, version in refs:
         parsed.files_seen += 1
         try:

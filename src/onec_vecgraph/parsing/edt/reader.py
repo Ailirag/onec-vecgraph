@@ -16,7 +16,9 @@ from pathlib import Path
 
 from lxml import etree
 
+from ..._native import native as _native
 from ...progress import Progress
+from .._rust_bridge import meta_object_from_dict
 from ..dump import TYPE_FOLDERS  # plural-folder -> kind map (identical across formats)
 from ..model import ConfigPart, MetaObject, ParsedConfig
 from ..objects import parse_rights  # EDT Rights.rights uses the same 'roles' namespace/schema
@@ -99,12 +101,15 @@ def _file_hash(path: Path) -> str:
 
 def enumerate_objects(parts: list[ConfigPart]) -> list[ObjectRef]:
     """Cheaply list (fqn, mdo, object_dir, config_id, content_hash) without parsing XML."""
-    out: list[ObjectRef] = []
+    raw: list[tuple[str, Path, Path, str]] = []
     for part in parts:
         src = Path(part.root_dir) / "src"
         for fqn, mdo, obj_dir in _iter_object_files(src):
-            out.append((fqn, mdo, obj_dir, part.config_id, _file_hash(mdo)))
-    return out
+            raw.append((fqn, mdo, obj_dir, part.config_id))
+    if (mod := _native()) is not None and raw:
+        hashes = mod.sha1_files_batch([str(r[1]) for r in raw])
+        return [(fqn, mdo, obj_dir, cid, h) for (fqn, mdo, obj_dir, cid), h in zip(raw, hashes)]
+    return [(fqn, mdo, obj_dir, cid, _file_hash(mdo)) for fqn, mdo, obj_dir, cid in raw]
 
 
 def _parse_object_file(fqn: str, mdo: Path, object_dir: Path, config_id: str,
@@ -124,6 +129,19 @@ def _parse_object_file(fqn: str, mdo: Path, object_dir: Path, config_id: str,
 
 def _parse_into(parsed: ParsedConfig, refs: list[ObjectRef], progress_label: str | None) -> None:
     prog = Progress(len(refs), progress_label, unit="объектов", rate_word="объект/с") if progress_label else None
+    if (mod := _native()) is not None and refs:
+        parsed.files_seen += len(refs)
+        items = [
+            ("edt", fqn, str(mdo), str(object_dir), config_id, version)
+            for fqn, mdo, object_dir, config_id, version in refs
+        ]
+        dicts, errs = mod.parse_objects_batch(items)
+        parsed.objects.extend(meta_object_from_dict(d) for d in dicts)
+        parsed.errors.extend(errs)
+        if prog:
+            prog.advance(len(refs))
+            prog.finish()
+        return
     for fqn, mdo, object_dir, config_id, version in refs:
         parsed.files_seen += 1
         try:

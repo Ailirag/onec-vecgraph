@@ -1,0 +1,15 @@
+[package]
+name = "onec-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "PyO3 bindings exposing onec-core as the onec_vecgraph_rust Python extension module."
+
+[lib]
+name = "onec_vecgraph_rust"
+crate-type = ["cdylib"]
+
+[dependencies]
+onec-core = { path = "../onec-core" }
+pyo3 = { version = "0.24", features = ["extension-module", "abi3-py312", "generate-import-lib"] }

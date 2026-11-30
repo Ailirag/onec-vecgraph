@@ -15,6 +15,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from ._native import native as _native
+
 # Identifier splitting for full-text: 1C identifiers are CamelCase / ВерхнийРегистр and
 # dotted (ОбщийМодуль.Метод). The standard FTS analyzer does NOT split sub-words, so a
 # query like "Продажи" would miss "ПродажиТоваров". We pre-split identifiers into tokens
@@ -26,6 +28,8 @@ _CAMEL = re.compile(r"(?<=[a-zа-яё0-9])(?=[A-ZА-ЯЁ])")
 def search_tokens(*sources: str | None) -> str:
     """Split identifiers into sub-word tokens (ПродажиТоваров → Продажи Товаров), keeping the
     originals; case-insensitively de-duplicated, order preserved. Shared by indexing + query."""
+    if (mod := _native()) is not None:
+        return mod.search_tokens([s for s in sources])
     out: list[str] = []
     seen: set[str] = set()
 

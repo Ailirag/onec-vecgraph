@@ -32,6 +32,7 @@ import threading
 import time
 from pathlib import Path
 
+from .._native import native as _native
 from ..chunking import search_tokens
 from . import freshness
 from . import admin as lite_admin
@@ -131,7 +132,8 @@ def fts_available() -> bool:
             con.execute("CREATE VIRTUAL TABLE t USING fts5(a)")
             return True
         finally:
-            con.close()
+            if con is not None:
+                con.close()
     except sqlite3.OperationalError:
         return False
 
@@ -279,7 +281,8 @@ def sql_query(ws: Workspace, sql: str = "", *, max_rows: int = 200) -> dict:
                 except sqlite3.Error:
                     counts[table] = None
         finally:
-            con.close()
+            if con is not None:
+                con.close()
         return {"schema": _SQL_SCHEMA_DOC, "row_counts": counts,
                 "examples": _SQL_EXAMPLES, "index": index_note}
     if err := _sql_reject(sql):
@@ -560,7 +563,8 @@ def indexed_heads(ws: Workspace) -> dict[str, str]:
         try:
             row = con.execute("SELECT value FROM meta WHERE key='heads'").fetchone()
         finally:
-            con.close()
+            if con is not None:
+                con.close()
     except sqlite3.Error:
         return {}
     try:
@@ -828,6 +832,55 @@ class FtsIndex:
                 except (TypeError, ValueError):
                     was, watch = {}, set()
                 fast = _git_delta(self.ws, was, watch)
+            if (mod := _native()) is not None:
+                # Close Python connection before Rust opens its write transaction.
+                con.close()
+                con = None
+                src_tuples = [
+                    (s.name, s.fmt, str(s.root), str(s.files_root))
+                    for s in self.ws.fts_sources
+                ]
+                lock_path = str(self._lock_handle[1]) if self._lock_handle else None
+                sources_json = json.dumps(_source_fingerprint(self.ws), ensure_ascii=False)
+                heads_now = _repo_heads(self.ws)
+                heads_json = json.dumps(heads_now, ensure_ascii=False)
+                if fast is not None:
+                    delta, dirty_now = fast
+                    src_idx = {id(s): i for i, s in enumerate(self.ws.fts_sources)}
+                    delta_entries = [
+                        (k, src_idx[id(s)])
+                        for k, s in sorted(self._delta_keys(delta).items())
+                    ]
+                    dirty_json = json.dumps(sorted(dirty_now), ensure_ascii=False)
+                    res = mod.build_fts_delta(
+                        str(self.path), src_tuples, delta_entries,
+                        str(self.ws.root), sources_json, heads_json, dirty_json, lock_path,
+                    )
+                else:
+                    dirty_now: set[str] = set()
+                    try:
+                        fresh = _git_delta(self.ws, heads_now)
+                        if fresh is not None:
+                            dirty_now = fresh[1]
+                    except Exception:  # noqa: BLE001
+                        dirty_now = set()
+                    dirty_json = json.dumps(sorted(dirty_now), ensure_ascii=False)
+                    res = mod.build_fts_full(
+                        str(self.path), src_tuples,
+                        str(self.ws.root), sources_json, heads_json, dirty_json, lock_path,
+                    )
+                self._last_refresh = time.monotonic()
+                return {
+                    "files_added": res["files_added"],
+                    "files_updated": res["files_updated"],
+                    "files_removed": res["files_removed"],
+                    "units_written": res["units_written"],
+                    "scan": res["scan"],
+                    "seconds": res["seconds"],
+                    "units": res["units"],
+                    "files": res["files"],
+                }
+
             if fast is not None:
                 delta, dirty_now = fast
                 stats = self._apply_delta(con, delta, known, reindex)
@@ -883,7 +936,8 @@ class FtsIndex:
                                       added=added, updated=updated, removed=removed,
                                       units_written=units_written)
         finally:
-            con.close()
+            if con is not None:
+                con.close()
 
     def _forget(self, con: sqlite3.Connection, gone: str) -> None:
         """Убрать из индекса все следы файла (юниты, рутины, рёбра, запись о файле)."""
@@ -1121,7 +1175,8 @@ class FtsIndex:
         except sqlite3.OperationalError as exc:
             return {"error": f"Ошибка запроса FTS: {exc}"}
         finally:
-            con.close()
+            if con is not None:
+                con.close()
         results = []
         for r in rows:
             abs_path = None
@@ -1215,7 +1270,8 @@ class FtsIndex:
         except sqlite3.Error:
             return out
         finally:
-            con.close()
+            if con is not None:
+                con.close()
         for (method_low, path, source, obj, module, rt_name, start, end, export,
              qualifier, line, idx_mtime) in rows:
             target = wanted.get(method_low)
@@ -1360,7 +1416,8 @@ class FtsIndex:
         except sqlite3.Error:
             return out
         finally:
-            con.close()
+            if con is not None:
+                con.close()
         for method_low, obj, rows_n, callers_n in rows:
             name = wanted.get(method_low)
             if name is None:
@@ -1414,7 +1471,8 @@ class FtsIndex:
         except sqlite3.Error:
             return {}
         finally:
-            con.close()
+            if con is not None:
+                con.close()
         return {wanted[m]: n for m, n in rows if m in wanted}
 
 

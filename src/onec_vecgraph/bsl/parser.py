@@ -11,6 +11,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from .._native import native as _native
+
 _IDENT = r"[A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*"
 _DECL_RE = re.compile(
     rf"^\s*(Процедура|Функция|Procedure|Function)\s+({_IDENT})\s*\((.*)$",
@@ -88,6 +90,8 @@ def strip_comments_strings(text: str) -> str:
     следующей строки: `//` — комментарий (гасим, состояние храним), `|` — продолжение, иначе
     литерал считаем незакрытым и обрываем на конце строки, чтобы не съесть остаток файла.
     """
+    if (mod := _native()) is not None:
+        return mod.strip_comments_strings(text)
     out: list[str] = []
     i, n = 0, len(text)
     in_str = False
@@ -155,6 +159,23 @@ def _find_calls(body: str, body_start_line: int = 0) -> list[Call]:
 
 
 def parse_module(text: str) -> list[Routine]:
+    if (mod := _native()) is not None:
+        return [
+            Routine(
+                name=r[0],
+                kind=r[1],
+                export=r[2],
+                start_line=r[3],
+                end_line=r[4],
+                region=r[5],
+                directive=r[6],
+                override_mode=r[7],
+                override_target=r[8],
+                unterminated=r[9],
+                calls=[Call(qualifier=c[0], method=c[1], line=c[2]) for c in r[10]],
+            )
+            for r in mod.parse_module(text)
+        ]
     clean = strip_comments_strings(text)
     lines = clean.split("\n")
     # Directives are matched on the RAW line: strip_comments_strings blanks string literals, which

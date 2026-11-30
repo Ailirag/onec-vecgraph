@@ -6,6 +6,8 @@ from pathlib import Path
 
 from lxml import etree
 
+from .._native import native as _native
+from ._rust_bridge import predefined_from_tuple, role_right_from_tuple
 from .model import (
     CommandRef,
     EnumValue,
@@ -310,6 +312,8 @@ def parse_object(
 
 def parse_rights(path: Path) -> list[RoleRight]:
     """Parse Roles/<Role>/Ext/Rights.xml -> per-object rights."""
+    if (mod := _native()) is not None:
+        return [role_right_from_tuple(t) for t in mod.parse_rights(str(path))]
     tree = etree.parse(str(path))
     root = tree.getroot()
     out: list[RoleRight] = []
@@ -328,6 +332,8 @@ def parse_rights(path: Path) -> list[RoleRight]:
 
 def parse_predefined(path: Path, owner_fqn: str) -> list[Predefined]:
     """Parse <Object>/Ext/Predefined.xml -> predefined items."""
+    if (mod := _native()) is not None:
+        return [predefined_from_tuple(t) for t in mod.parse_predefined(str(path), owner_fqn)]
     tree = etree.parse(str(path))
     root = tree.getroot()
     out: list[Predefined] = []

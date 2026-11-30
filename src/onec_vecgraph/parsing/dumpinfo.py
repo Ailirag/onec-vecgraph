@@ -6,6 +6,7 @@ from pathlib import Path
 
 from lxml import etree
 
+from .._native import native as _native
 from .ns import DUMPINFO, q
 
 
@@ -15,6 +16,8 @@ def parse_dump_info(part_dir: Path) -> dict[str, str]:
     Only direct children of <ConfigVersions> carry the object-level hash (which rolls up
     the object's own definition incl. attributes). Forms/child metadata are nested.
     """
+    if (mod := _native()) is not None:
+        return dict(mod.parse_dump_info(str(part_dir)))
     path = part_dir / "ConfigDumpInfo.xml"
     if not path.is_file():
         return {}
