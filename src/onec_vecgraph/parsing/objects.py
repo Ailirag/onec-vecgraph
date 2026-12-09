@@ -311,7 +311,7 @@ def parse_object(
 
 
 def parse_rights(path: Path) -> list[RoleRight]:
-    """Parse Roles/<Role>/Ext/Rights.xml -> per-object rights."""
+    """Parse Roles/<Role>/Ext/Rights.xml (or EDT Rights.rights) -> per-object rights + RLS."""
     if (mod := _native()) is not None:
         return [role_right_from_tuple(t) for t in mod.parse_rights(str(path))]
     tree = etree.parse(str(path))
@@ -320,14 +320,59 @@ def parse_rights(path: Path) -> list[RoleRight]:
     for obj in root.findall(q(ROLES, "object")):
         obj_name = text(obj, q(ROLES, "name"))
         rights: dict[str, bool] = {}
+        restrictions: dict[str, list[dict[str, str]]] = {}
         for r in obj.findall(q(ROLES, "right")):
             rname = text(r, q(ROLES, "name"))
             rval = text(r, q(ROLES, "value")).lower() == "true"
             if rname:
                 rights[rname] = rval
+                rls_entries: list[dict[str, str]] = []
+                for rbc in r.findall(q(ROLES, "restrictionByCondition")):
+                    cond = text(rbc, q(ROLES, "condition"))
+                    fields = [
+                        (f.text or "").strip()
+                        for f in rbc.findall(q(ROLES, "field"))
+                        if (f.text or "").strip()
+                    ]
+                    if cond or fields:
+                        item: dict[str, str] = {}
+                        if cond:
+                            item["condition"] = cond
+                        if fields:
+                            item["fields"] = ", ".join(fields)
+                        rls_entries.append(item)
+                if rls_entries:
+                    restrictions[rname] = rls_entries
         if obj_name:
-            out.append(RoleRight(object_fqn=obj_name, rights=rights))
+            out.append(RoleRight(object_fqn=obj_name, rights=rights, restrictions=restrictions))
     return out
+
+
+def parse_rights_meta(path: Path) -> dict:
+    """Parse top-level role flags and RLS restriction templates from Rights.xml / Rights.rights."""
+    if (mod := _native()) is not None:
+        return mod.parse_rights_meta(str(path))
+    try:
+        root = etree.parse(str(path)).getroot()
+    except (OSError, etree.XMLSyntaxError):
+        return {
+            "set_for_new_objects": False,
+            "set_for_attributes_by_default": False,
+            "independent_rights_of_child_objects": False,
+            "restriction_templates": [],
+        }
+    templates: list[dict[str, str]] = []
+    for tpl in root.findall(q(ROLES, "restrictionTemplate")):
+        tname = text(tpl, q(ROLES, "name"))
+        tcond = text(tpl, q(ROLES, "condition"))
+        if tname or tcond:
+            templates.append({"name": tname, "condition": tcond})
+    return {
+        "set_for_new_objects": text(root, q(ROLES, "setForNewObjects")).lower() == "true",
+        "set_for_attributes_by_default": text(root, q(ROLES, "setForAttributesByDefault")).lower() == "true",
+        "independent_rights_of_child_objects": text(root, q(ROLES, "independentRightsOfChildObjects")).lower() == "true",
+        "restriction_templates": templates,
+    }
 
 
 def parse_predefined(path: Path, owner_fqn: str) -> list[Predefined]:

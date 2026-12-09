@@ -127,6 +127,7 @@ class TemplateRef:
 class RoleRight:
     object_fqn: str
     rights: dict[str, bool] = field(default_factory=dict)
+    restrictions: dict[str, list[dict[str, str]]] = field(default_factory=dict)
 
 
 @dataclass

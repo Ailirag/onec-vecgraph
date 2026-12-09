@@ -15,7 +15,7 @@ from onec_vecgraph.bsl import parser as bsl_parser
 from onec_vecgraph.lite import Workspace, fts
 from onec_vecgraph.parsing import parse_config
 from onec_vecgraph.parsing.forms import extract_form_text, parse_form_handlers
-from onec_vecgraph.parsing.objects import parse_rights
+from onec_vecgraph.parsing.objects import parse_rights, parse_rights_meta
 
 pytestmark = pytest.mark.skipif(
     not _native.is_available(), reason="onec_vecgraph_rust native extension not installed"
@@ -161,17 +161,20 @@ def test_metadata_and_forms_and_rights_parity(tmp_path: Path, monkeypatch: pytes
     rs_handlers = parse_form_handlers(str(form_p))
     rs_ftext = extract_form_text(str(form_p))
     rs_rights = [asdict(r) for r in parse_rights(rights_p)]
+    rs_rmeta = parse_rights_meta(rights_p)
 
     monkeypatch.setenv("ONEC_RUST", "0")
     py_cfg = parse_config(root, tenant_id="t")
     py_handlers = parse_form_handlers(str(form_p))
     py_ftext = extract_form_text(str(form_p))
     py_rights = [asdict(r) for r in parse_rights(rights_p)]
+    py_rmeta = parse_rights_meta(rights_p)
 
     assert [asdict(o) for o in rs_cfg.objects] == [asdict(o) for o in py_cfg.objects]
     assert rs_handlers == py_handlers
     assert rs_ftext == py_ftext
     assert rs_rights == py_rights
+    assert rs_rmeta == py_rmeta
 
 
 def test_fts_db_exact_parity_and_mtime_freshness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -34,7 +34,7 @@ def field_from_tuple(ft: tuple[Any, ...]) -> Field:
 
 
 def role_right_from_tuple(rr: tuple[Any, ...]) -> RoleRight:
-    return RoleRight(object_fqn=rr[0], rights=dict(rr[1]))
+    return RoleRight(object_fqn=rr[0], rights=dict(rr[1]), restrictions=dict(rr[2]))
 
 
 def predefined_from_tuple(p: tuple[Any, ...]) -> Predefined:

@@ -783,8 +783,15 @@ def _object_payload(ws: Workspace, obj: MetaObject, detail: bool) -> dict:
         ]
     if obj.rights:
         out["rights_objects"] = len(obj.rights)
+        rls_objects = sum(1 for r in obj.rights if getattr(r, "restrictions", None))
+        if rls_objects:
+            out["rls_objects"] = rls_objects
         out["rights_sample"] = [
-            {"object": r.object_fqn, "rights": {k: v for k, v in r.rights.items() if v}}
+            {
+                "object": r.object_fqn,
+                "rights": {k: v for k, v in r.rights.items() if v},
+                **({"rls": r.restrictions} if getattr(r, "restrictions", None) else {}),
+            }
             for r in obj.rights[:30]
         ]
     if detail and obj.details:
@@ -1451,6 +1458,171 @@ def find_type_usages(kind: str, name: str, max_results: int = 100, source: str =
         return _err(err)
     return code_intel.type_usages(_ws(workspace), kind, name, max_results=max_results,
                                   source=source, offset=offset)
+
+
+_RIGHT_ALIASES_RU: dict[str, str] = {
+    "чтение": "Read",
+    "добавление": "Insert",
+    "изменение": "Update",
+    "удаление": "Delete",
+    "проведение": "Posting",
+    "отменапроведения": "UndoPosting",
+    "просмотр": "View",
+    "редактирование": "Edit",
+    "интерактивноедобавление": "InteractiveInsert",
+    "интерактивноеудаление": "InteractiveDelete",
+    "интерактивноеизменениепроведенных": "InteractiveChangeOfPosted",
+    "интерактивноепроведение": "InteractivePosting",
+    "интерактивнаяотменапроведения": "InteractiveUndoPosting",
+    "вводпостроке": "InputByString",
+    "управлениеитогами": "TotalsControl",
+    "использование": "Use",
+    "администрирование": "Administration",
+    "интерактивноеоткрытие": "InteractiveOpen",
+}
+_KIND_RU_TO_EN: dict[str, str] = {v.lower(): k for k, v in KIND_RU.items()}
+_RIGHTS_META_CACHE: dict[str, tuple[float, dict]] = {}
+
+
+def _rights_meta_cached(rights_path: Path) -> dict:
+    from ..parsing.objects import parse_rights_meta
+
+    key = str(rights_path)
+    try:
+        mtime = rights_path.stat().st_mtime
+    except OSError:
+        return {
+            "set_for_new_objects": False,
+            "set_for_attributes_by_default": False,
+            "independent_rights_of_child_objects": False,
+            "restriction_templates": [],
+        }
+    hit = _RIGHTS_META_CACHE.get(key)
+    if hit and hit[0] == mtime:
+        return hit[1]
+    meta = parse_rights_meta(rights_path)
+    _RIGHTS_META_CACHE[key] = (mtime, meta)
+    return meta
+
+
+@_tool
+def find_role_grants(kind: str = "", name: str = "", right: str = "", rls_only: bool = False,
+                     include_rls: bool = True, source: str = "", max_results: int = 100,
+                     offset: int = 0, workspace: str = "") -> dict:
+    """Обратный поиск прав ролей и ограничений RLS (Rights.xml / EDT Rights.rights).
+
+    Отвечает на вопрос «какие роли выдают права (и RLS) на объект метаданных» по всем
+    источникам (расширения + база). kind и right принимают английские и русские названия
+    (Document/Документ, Read/Чтение, Posting/Проведение, Update/Изменение и т.д.).
+    Отдельно возвращает роли с флагом setForNewObjects=true (например ПолныеПрава),
+    которые имеют права по умолчанию без явной записи объекта в Rights.xml."""
+    if offset < 0 or not 1 <= max_results <= 500:
+        return _err("offset >= 0; max_results от 1 до 500")
+    ws = _ws(workspace)
+    norm_kind = kind.strip()
+    if norm_kind:
+        norm_kind = _KIND_RU_TO_EN.get(norm_kind.lower(), norm_kind)
+        if err := _kind_ok(norm_kind):
+            return _err(err)
+    norm_name = name.strip()
+    norm_right = right.strip()
+    if norm_right:
+        norm_right = _RIGHT_ALIASES_RU.get(norm_right.lower(), norm_right)
+    want_right_low = norm_right.lower()
+
+    srcs, serr = ws.resolve_sources(source)
+    if serr:
+        return _err(serr)
+
+    want_fqn_low = f"{norm_kind}.{norm_name}".lower() if (norm_kind and norm_name) else ""
+    want_prefix_low = f"{norm_kind}.".lower() if (norm_kind and not norm_name) else ""
+
+    grants: list[dict] = []
+    set_for_new: list[dict] = []
+    roles_scanned = 0
+    rls_total = 0
+
+    for src in srcs:
+        for ref in ws.listing(src):
+            fqn, _meta_path, obj_dir = ref
+            if not fqn.startswith("Role."):
+                continue
+            roles_scanned += 1
+            role_name = fqn.partition(".")[2]
+            rights_path = (
+                obj_dir / "Rights.rights"
+                if src.fmt == "edt"
+                else obj_dir / "Ext" / "Rights.xml"
+            )
+            rmeta = _rights_meta_cached(rights_path) if rights_path.is_file() else {}
+            role_obj = ws.parse_object(src, ref)
+            role_has_explicit_for_target = False
+
+            for rr in role_obj.rights:
+                obj_low = rr.object_fqn.lower()
+                if want_fqn_low:
+                    if obj_low != want_fqn_low and not obj_low.startswith(want_fqn_low + "."):
+                        continue
+                    role_has_explicit_for_target = True
+                elif want_prefix_low:
+                    if not obj_low.startswith(want_prefix_low):
+                        continue
+                elif norm_name:
+                    if norm_name.lower() not in obj_low:
+                        continue
+
+                active_rights = sorted(k for k, v in rr.rights.items() if v)
+                if not active_rights:
+                    continue
+                if want_right_low and not any(r.lower() == want_right_low for r in active_rights):
+                    continue
+
+                rls_map = getattr(rr, "restrictions", None) or {}
+                if want_right_low:
+                    rls_map = {k: v for k, v in rls_map.items() if k.lower() == want_right_low}
+                has_rls = bool(rls_map)
+                if rls_only and not has_rls:
+                    continue
+                if has_rls:
+                    rls_total += 1
+
+                row: dict = {
+                    "role": role_name,
+                    "source": src.name,
+                    "object": rr.object_fqn,
+                    "rights": active_rights,
+                    "has_rls": has_rls,
+                }
+                if include_rls and has_rls:
+                    row["rls"] = rls_map
+                grants.append(row)
+
+            if rmeta.get("set_for_new_objects") and not role_has_explicit_for_target and not rls_only:
+                set_for_new.append({
+                    "role": role_name,
+                    "source": src.name,
+                    "set_for_new_objects": True,
+                })
+
+    grants.sort(key=lambda r: (r["object"].lower(), r["role"].lower(), r["source"].lower()))
+    set_for_new.sort(key=lambda r: (r["role"].lower(), r["source"].lower()))
+    total = len(grants)
+    window = grants[offset: offset + max_results]
+    return {
+        "kind": norm_kind,
+        "name": norm_name,
+        "right": norm_right,
+        "rls_only": rls_only,
+        "roles_scanned": roles_scanned,
+        "grant_count": total,
+        "rls_count": rls_total,
+        "returned": len(window),
+        "offset": offset,
+        "truncated": offset + len(window) < total,
+        "next_offset": offset + len(window) if offset + len(window) < total else None,
+        "grants": window,
+        "set_for_new_objects_roles": set_for_new,
+    }
 
 
 # --------------------------------------------------------------------------- #
