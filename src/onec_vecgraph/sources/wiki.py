@@ -297,7 +297,7 @@ class WikiSource(Source):
                 continue
             title = str(data.get("title") or meta["title"])
             # Хлебные крошки из API — настоящие заголовки разделов, а не сегменты slug:
-            # «🏛 GrandTrade Вики ▸ 🏷️ Продукты GT ▸ 1С ▸ 1С:УТ». Последний элемент — сама
+            # «Вики ▸ Продукты ▸ 1С ▸ 1С:УТ». Последний элемент — сама
             # страница, её заголовок и так идёт отдельным полем.
             crumbs = [str(c.get("title") or "").strip()
                       for c in (data.get("breadcrumbs") or []) if isinstance(c, dict)]
