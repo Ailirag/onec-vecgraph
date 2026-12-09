@@ -13,6 +13,7 @@ import inspect
 import logging
 from functools import wraps
 import os
+import subprocess
 import threading
 from copy import deepcopy
 from pathlib import Path
@@ -1505,6 +1506,58 @@ def _rights_meta_cached(rights_path: Path) -> dict:
     return meta
 
 
+def _prefilter_role_rights_files(roles_dir: Path, target_needle: str,
+                                 include_set_for_new: bool) -> set[Path] | None:
+    """Fast ripgrep prefilter over Roles/**/Rights.{xml,rights}.
+
+    Returns a set of resolved Rights paths that mention `target_needle` (or
+    `setForNewObjects=true` when `include_set_for_new` is True), or None if
+    ripgrep is unavailable / errored (caller falls back to full scan).
+    """
+    rg = search.rg_path()
+    if not rg:
+        return None
+    if not roles_dir.is_dir():
+        return None
+    cmd = [
+        rg,
+        "--files-with-matches",
+        "--fixed-strings",
+        "--ignore-case",
+        "--no-ignore",
+        "--hidden",
+        "--glob", "Rights.xml",
+        "--glob", "Rights.rights",
+        "-e", target_needle,
+    ]
+    if include_set_for_new:
+        cmd.extend(["-e", "setForNewObjects>true", "-e", "setForNewObjects: true"])
+    cmd.append(str(roles_dir))
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode not in (0, 1):
+        return None
+    out: set[Path] = set()
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if line:
+            try:
+                out.add(Path(line).resolve())
+            except OSError:
+                out.add(Path(line))
+    return out
+
+
 @_tool
 def find_role_grants(kind: str = "", name: str = "", right: str = "", rls_only: bool = False,
                      include_rls: bool = True, source: str = "", max_results: int = 100,
@@ -1536,6 +1589,13 @@ def find_role_grants(kind: str = "", name: str = "", right: str = "", rls_only: 
 
     want_fqn_low = f"{norm_kind}.{norm_name}".lower() if (norm_kind and norm_name) else ""
     want_prefix_low = f"{norm_kind}.".lower() if (norm_kind and not norm_name) else ""
+    prefilter_needle = (
+        f"{norm_kind}.{norm_name}" if (norm_kind and norm_name)
+        else f"{norm_kind}." if (norm_kind and not norm_name)
+        else norm_name if norm_name
+        else "restrictionByCondition" if rls_only
+        else ""
+    )
 
     grants: list[dict] = []
     set_for_new: list[dict] = []
@@ -1543,10 +1603,24 @@ def find_role_grants(kind: str = "", name: str = "", right: str = "", rls_only: 
     rls_total = 0
 
     for src in srcs:
-        for ref in ws.listing(src):
+        role_refs = [ref for ref in ws.listing(src) if ref[0].startswith("Role.")]
+        if not role_refs:
+            continue
+        candidate_rights: set[Path] | None = None
+        if prefilter_needle:
+            roles_dirs = {ref[2].parent for ref in role_refs}
+            merged: set[Path] = set()
+            all_ok = True
+            for rdir in roles_dirs:
+                part = _prefilter_role_rights_files(rdir, prefilter_needle, include_set_for_new=(not rls_only))
+                if part is None:
+                    all_ok = False
+                    break
+                merged.update(part)
+            if all_ok:
+                candidate_rights = merged
+        for ref in role_refs:
             fqn, _meta_path, obj_dir = ref
-            if not fqn.startswith("Role."):
-                continue
             roles_scanned += 1
             role_name = fqn.partition(".")[2]
             rights_path = (
@@ -1554,7 +1628,16 @@ def find_role_grants(kind: str = "", name: str = "", right: str = "", rls_only: 
                 if src.fmt == "edt"
                 else obj_dir / "Ext" / "Rights.xml"
             )
-            rmeta = _rights_meta_cached(rights_path) if rights_path.is_file() else {}
+            if candidate_rights is not None:
+                try:
+                    rp_resolved = rights_path.resolve()
+                except OSError:
+                    rp_resolved = rights_path
+                if rp_resolved not in candidate_rights:
+                    continue
+            elif not rights_path.is_file():
+                continue
+            rmeta = _rights_meta_cached(rights_path)
             role_obj = ws.parse_object(src, ref)
             role_has_explicit_for_target = False
 

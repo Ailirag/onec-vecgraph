@@ -206,3 +206,27 @@ def test_find_role_grants_edt_format(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert res["grants"][0]["role"] == "ЭДТМенеджер"
     assert res["grants"][0]["has_rls"] is True
     assert res["grants"][0]["rls"]["Read"][0]["fields"] == "ИНН"
+
+
+def test_find_role_grants_rg_prefilter_matches_full_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """ripgrep prefilter must return identical grants, RLS and setForNewObjects as full XML scan."""
+    from onec_vecgraph.lite import search as lite_search
+
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "Configuration.xml").write_text(_CFG_XML, encoding="utf-8")
+    _write_cfg_role(base, "МенеджерПродаж", _MANAGER_RIGHTS)
+    _write_cfg_role(base, "ПолныеПрава", _FULL_RIGHTS)
+
+    state = tmp_path / "state.json"
+    monkeypatch.setenv("ONEC_LITE_STATE", str(state))
+    monkeypatch.setattr(lite_server, "_WORKSPACES", {})
+    monkeypatch.setattr(lite_server, "_RIGHTS_META_CACHE", {})
+    lite_admin.upsert_workspace(state, "demo", str(base), [])
+
+    with_rg = lite_server.find_role_grants(kind="Document", name="ЗаказКлиента", workspace="demo")
+    monkeypatch.setattr(lite_search, "rg_path", lambda: None)
+    monkeypatch.setattr(lite_server, "_WORKSPACES", {})
+    monkeypatch.setattr(lite_server, "_RIGHTS_META_CACHE", {})
+    without_rg = lite_server.find_role_grants(kind="Document", name="ЗаказКлиента", workspace="demo")
+    assert with_rg == without_rg
