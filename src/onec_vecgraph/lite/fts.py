@@ -39,7 +39,8 @@ from . import admin as lite_admin
 from . import code_intel, text_search
 from .workspace import LiteSource, Workspace, read_text
 
-_SCHEMA_VERSION = 9  # v9: documentation is a separately weighted FTS column
+_SCHEMA_VERSION = 10  # v10: split units_routine/units_object, exact_name + tokenchars '_', source_tag, symbol_trigrams
+# v9: documentation is a separately weighted FTS column
 # v8: исправлен разбор — конец рутины после `;` и многострочный
 # литерал с закомментированным продолжением (парсер терял рутины ЦЕЛИКОМ, а их тело
 # приписывалось предыдущей); инкремент по mtime сам бы это не пересобрал — файлы не менялись
@@ -57,6 +58,11 @@ _DOC_HEAD_LINES = 40  # сколько строк «шапки» над объя
 _BUILD_LOCK_STALE = 120.0  # сек без «касания» лока -> процесс-владелец умер, лок забираем
 _LOCK_HEARTBEAT = 20.0     # сек: как часто живая сборка обновляет mtime своего лока
 _BUILD_WAIT = 900.0  # сек: сколько синхронный build() ждёт уже идущую сборку
+_FTS_TIER_TIMEOUT = 3.0    # сек: жёсткий дедлайн на один тир FTS-поиска
+_FTS_TOTAL_TIMEOUT = 8.0   # сек: общий дедлайн на весь вызов fts_search (ниже клиентских 30с)
+_SYM_TIMEOUT = 5.0         # сек: дедлайн на чтение symbols / symbol_trigrams
+_COUNT_CAP = 2000          # верхний предел точного подсчёта total_matches для широких тиров
+_BM25_WEIGHTS = "24.0, 12.0, 6.0, 4.0, 1.0, 0.0"  # exact_name, title, tokens, documentation, body, source_tag
 
 
 def _touch_build_lock(handle) -> None:
@@ -218,8 +224,10 @@ _SQL_SCHEMA_DOC: dict[str, str] = {
              "qualifier, qualifier_low, line",
     "files": "проиндексированные файлы: path, mtime, kind ('bsl' | 'meta')",
     "meta": "служебное: built_at, root, sources (отпечаток состава), heads (коммиты репо)",
-    "unit_map": "связь path -> rowid юнита FTS (units); для агрегатов обычно не нужна",
-    "units": "FTS5-таблица юнитов поиска; полнотекстовый поиск — через fts_search, не SQL",
+    "unit_map": "связь path -> (tbl, rowid_ref) юнитов FTS (units_routine/units_object)",
+    "units_routine": "FTS5-таблица процедур и функций; поиск — через fts_search, не SQL",
+    "units_object": "FTS5-таблица карточек метаданных; поиск — через fts_search, не SQL",
+    "symbol_trigrams": "FTS5-триграммы имён символов для быстрого поиска по подстроке",
 }
 _SQL_EXAMPLES = [
     "SELECT object, COUNT(*) n FROM symbols GROUP BY object ORDER BY n DESC LIMIT 20",
@@ -319,12 +327,29 @@ def sql_query(ws: Workspace, sql: str = "", *, max_rows: int = 200) -> dict:
     }
 
 
-def _connect(path: Path) -> sqlite3.Connection:
+def _connect(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
+    if readonly:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=15)
+        con.execute("PRAGMA query_only=ON")
+        con.execute("PRAGMA temp_store=MEMORY")
+        con.execute("PRAGMA cache_size=-32768")
+        return con
     path.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(str(path), timeout=30)
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA synchronous=NORMAL")
+    con.execute("PRAGMA temp_store=MEMORY")
+    con.execute("PRAGMA cache_size=-65536")
     return con
+
+
+def _set_deadline(con: sqlite3.Connection, timeout_s: float) -> float:
+    deadline = time.monotonic() + max(0.05, timeout_s)
+    con.set_progress_handler(
+        lambda: 1 if time.monotonic() > deadline else 0,
+        _SQL_STEP_CHECK,
+    )
+    return deadline
 
 
 def _ensure_schema(con: sqlite3.Connection) -> None:
@@ -334,6 +359,9 @@ def _ensure_schema(con: sqlite3.Connection) -> None:
     con.executescript(
         """
         DROP TABLE IF EXISTS units;
+        DROP TABLE IF EXISTS units_routine;
+        DROP TABLE IF EXISTS units_object;
+        DROP TABLE IF EXISTS symbol_trigrams;
         DROP TABLE IF EXISTS unit_map;
         DROP TABLE IF EXISTS files;
         DROP TABLE IF EXISTS meta;
@@ -341,13 +369,19 @@ def _ensure_schema(con: sqlite3.Connection) -> None:
         -- «table symbols already exists»: пересоздаём весь набор, а не часть.
         DROP TABLE IF EXISTS calls;
         DROP TABLE IF EXISTS symbols;
-        CREATE VIRTUAL TABLE units USING fts5(
-            title, tokens, documentation, body,
-            display UNINDEXED, unit UNINDEXED, source UNINDEXED, object UNINDEXED,
+        CREATE VIRTUAL TABLE units_routine USING fts5(
+            exact_name, title, tokens, documentation, body, source_tag,
+            display UNINDEXED, source UNINDEXED, object UNINDEXED,
             path UNINDEXED, line UNINDEXED,
-            tokenize='unicode61 remove_diacritics 2'
+            tokenize="unicode61 remove_diacritics 2 tokenchars '_'"
         );
-        CREATE TABLE unit_map(path TEXT NOT NULL, rowid_ref INTEGER NOT NULL);
+        CREATE VIRTUAL TABLE units_object USING fts5(
+            exact_name, title, tokens, documentation, body, source_tag,
+            display UNINDEXED, source UNINDEXED, object UNINDEXED,
+            path UNINDEXED, line UNINDEXED,
+            tokenize="unicode61 remove_diacritics 2 tokenchars '_'"
+        );
+        CREATE TABLE unit_map(path TEXT NOT NULL, tbl TEXT NOT NULL, rowid_ref INTEGER NOT NULL);
         CREATE INDEX unit_map_path ON unit_map(path);
         CREATE TABLE files(path TEXT PRIMARY KEY, mtime REAL NOT NULL, kind TEXT NOT NULL);
         CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -366,7 +400,13 @@ def _ensure_schema(con: sqlite3.Connection) -> None:
         );
         CREATE INDEX symbols_name ON symbols(name_low);
         CREATE INDEX symbols_path ON symbols(path);
+        CREATE INDEX symbols_object ON symbols(object_low);
+        CREATE INDEX symbols_obj_name ON symbols(object_low, name_low);
         CREATE INDEX symbols_override ON symbols(override_target_low);
+        CREATE VIRTUAL TABLE symbol_trigrams USING fts5(
+            name, object,
+            tokenize='trigram'
+        );
         CREATE TABLE calls(
             caller_id INTEGER NOT NULL, method_low TEXT NOT NULL,
             qualifier TEXT, qualifier_low TEXT, line INTEGER NOT NULL
@@ -391,6 +431,7 @@ def _bsl_units(ws: Workspace, src: LiteSource, path: Path) -> list[tuple]:
     lines = text.splitlines()
     rows: list[tuple] = []
     routines = code_intel.routines_of(path)
+    src_tag = text_search.source_tag(src_name)
     prev_end = 0  # 1-based номер последней строки предыдущей рутины
     for rt in routines:
         # В юнит входит и «шапка» над объявлением — блок документирующих комментариев между
@@ -403,33 +444,41 @@ def _bsl_units(ws: Workspace, src: LiteSource, path: Path) -> list[tuple]:
         body = "\n".join(lines[rt.start_line - 1: rt.end_line])[:_BODY_CAP]
         tokens = search_tokens(rt.name, descr.get("object"), descr.get("module"), rt.region)
         rows.append((
-            search_tokens(rt.name), tokens, documentation, body,
-            rt.name, "routine", src_name, descr.get("object", ""), rel, rt.start_line,
+            rt.name, search_tokens(rt.name), tokens, documentation, body, src_tag,
+            rt.name, src_name, descr.get("object", ""), rel, rt.start_line,
         ))
         prev_end = rt.end_line
     return rows
 
 
 def _write_symbols(con: sqlite3.Connection, ws: Workspace, src: LiteSource, path: Path) -> None:
-    """Рутины файла и их вызовы -> symbols/calls (модуль уже разобран кэшем routines_of)."""
+    """Рутины файла и их вызовы -> symbols/symbol_trigrams/calls (модуль уже разобран кэшем)."""
     key = str(path)
     con.execute("DELETE FROM calls WHERE caller_id IN (SELECT id FROM symbols WHERE path=?)",
+                (key,))
+    con.execute("DELETE FROM symbol_trigrams WHERE rowid IN (SELECT id FROM symbols WHERE path=?)",
                 (key,))
     con.execute("DELETE FROM symbols WHERE path=?", (key,))
     src_name, rel = ws.source_of_path(path)
     descr = code_intel.describe_bsl_path(src, rel)
+    obj_fqn = descr.get("object", "")
+    obj_low = (obj_fqn or "").lower()
     for rt in code_intel.routines_of(path):
         cur = con.execute(
             "INSERT INTO symbols(path, source, object, module, name, name_low, object_low,"
             " start_line, end_line, export, directive, override_mode, override_target,"
             " override_target_low) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (key, src_name, descr.get("object", ""), descr.get("module", ""), rt.name,
-             rt.name.lower(), (descr.get("object") or "").lower(),
+            (key, src_name, obj_fqn, descr.get("module", ""), rt.name,
+             rt.name.lower(), obj_low,
              rt.start_line, rt.end_line, int(rt.export), rt.directive,
              rt.override_mode, rt.override_target,
              (rt.override_target or "").lower() or None),
         )
         rid = cur.lastrowid
+        con.execute(
+            "INSERT INTO symbol_trigrams(rowid, name, object) VALUES(?,?,?)",
+            (rid, rt.name, obj_fqn),
+        )
         if rt.calls:
             con.executemany(
                 "INSERT INTO calls(caller_id, method_low, qualifier, qualifier_low, line)"
@@ -460,10 +509,12 @@ def _object_units(ws: Workspace, src: LiteSource, ref) -> list[tuple]:
         parts.append(f"{v.name} {v.synonym}".strip())
         token_srcs += [v.name, v.synonym]
     _src_name, rel = ws.source_of_path(meta)
+    exact_name = f"{obj.kind} {obj.name}"
+    src_tag = text_search.source_tag(src.name)
     return [(
-        search_tokens(obj.kind, obj.name, obj.synonym), search_tokens(*token_srcs), obj.synonym or "",
-        "\n".join(p for p in parts if p)[:_BODY_CAP],
-        fqn, "object", src.name, fqn, rel, 1,
+        exact_name, search_tokens(obj.kind, obj.name, obj.synonym), search_tokens(*token_srcs),
+        obj.synonym or "", "\n".join(p for p in parts if p)[:_BODY_CAP], src_tag,
+        fqn, src.name, fqn, rel, 1,
     )]
 
 
@@ -634,7 +685,7 @@ class FtsIndex:
         if not self.path.is_file():
             return out
         try:
-            con = _connect(self.path)
+            con = _connect(self.path, readonly=True)
             try:
                 if con.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA_VERSION:
                     out["schema_outdated"] = True  # нужна полная пересборка, инкремент не спасёт
@@ -800,19 +851,23 @@ class FtsIndex:
                 считаться у ВЫЗЫВАЮЩЕГО: замыкание на nonlocal работало только для полного
                 обхода, а git-дельта отчитывалась «units_written: 0» при записанных юнитах."""
                 key = str(abs_path)
-                for (rid,) in con.execute(
-                    "SELECT rowid_ref FROM unit_map WHERE path=?", (key,)
+                for tbl, rid in con.execute(
+                    "SELECT tbl, rowid_ref FROM unit_map WHERE path=?", (key,)
                 ):
-                    con.execute("DELETE FROM units WHERE rowid=?", (rid,))
+                    target = "units_routine" if tbl == "routine" else "units_object"
+                    con.execute(f"DELETE FROM {target} WHERE rowid=?", (rid,))
                 con.execute("DELETE FROM unit_map WHERE path=?", (key,))
                 written = 0
+                tbl_kind = "routine" if kind == "bsl" else "object"
+                target_tbl = "units_routine" if kind == "bsl" else "units_object"
                 for row in rows:
                     cur = con.execute(
-                        "INSERT INTO units(title, tokens, documentation, body, display, unit, source,"
-                        " object, path, line) VALUES(?,?,?,?,?,?,?,?,?,?)", row,
+                        f"INSERT INTO {target_tbl}(exact_name, title, tokens, documentation, body,"
+                        " source_tag, display, source, object, path, line)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?,?)", row,
                     )
-                    con.execute("INSERT INTO unit_map(path, rowid_ref) VALUES(?,?)",
-                                (key, cur.lastrowid))
+                    con.execute("INSERT INTO unit_map(path, tbl, rowid_ref) VALUES(?,?,?)",
+                                (key, tbl_kind, cur.lastrowid))
                     written += 1
                 con.execute(
                     "INSERT OR REPLACE INTO files(path, mtime, kind) VALUES(?,?,?)",
@@ -940,13 +995,18 @@ class FtsIndex:
                 con.close()
 
     def _forget(self, con: sqlite3.Connection, gone: str) -> None:
-        """Убрать из индекса все следы файла (юниты, рутины, рёбра, запись о файле)."""
-        for (rid,) in con.execute("SELECT rowid_ref FROM unit_map WHERE path=?", (gone,)):
-            con.execute("DELETE FROM units WHERE rowid=?", (rid,))
+        """Убрать из индекса все следы файла (юниты, рутины, триграммы, рёбра, запись о файле)."""
+        for tbl, rid in con.execute("SELECT tbl, rowid_ref FROM unit_map WHERE path=?", (gone,)):
+            target = "units_routine" if tbl == "routine" else "units_object"
+            con.execute(f"DELETE FROM {target} WHERE rowid=?", (rid,))
         con.execute("DELETE FROM unit_map WHERE path=?", (gone,))
         con.execute("DELETE FROM files WHERE path=?", (gone,))
         con.execute(
             "DELETE FROM calls WHERE caller_id IN (SELECT id FROM symbols WHERE path=?)", (gone,))
+        con.execute(
+            "DELETE FROM symbol_trigrams WHERE rowid IN (SELECT id FROM symbols WHERE path=?)",
+            (gone,),
+        )
         con.execute("DELETE FROM symbols WHERE path=?", (gone,))
 
     def _full_walk_fresh(self, meta: dict) -> bool:
@@ -1079,7 +1139,7 @@ class FtsIndex:
         if not self.path.is_file():
             return None
         try:
-            con = _connect(self.path)
+            con = _connect(self.path, readonly=True)
             try:
                 if con.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA_VERSION:
                     return None
@@ -1089,6 +1149,44 @@ class FtsIndex:
                 con.close()
         except sqlite3.Error:
             return None
+
+    def git_covers_all_sources(self) -> bool:
+        """True if every workspace source is git-tracked and recorded in `meta.heads`.
+
+        When True, `_dirty_bsl_files | _behind_index_files` is guaranteed complete, so an empty
+        symbol lookup is a proven zero (no 20-second full-repo ripgrep fallback on typos).
+        """
+        if not self.path.is_file():
+            return False
+        if freshness.required():
+            return True
+        try:
+            con = _connect(self.path, readonly=True)
+            try:
+                if con.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA_VERSION:
+                    return False
+                meta = dict(con.execute("SELECT key, value FROM meta WHERE key IN ('heads', 'sources')"))
+            finally:
+                con.close()
+            if self._sources_changed(meta):
+                return False
+            indexed = json.loads(meta.get("heads") or "{}")
+            if not indexed:
+                return False
+            now_heads = _repo_heads(self.ws)
+            if not now_heads:
+                return False
+            # Verify every workspace source root sits inside a git repo represented in both maps.
+            repo_roots = [Path(r).resolve() for r in now_heads if r in indexed]
+            if not repo_roots:
+                return False
+            for s in self.ws.sources:
+                sroot = s.root.resolve()
+                if not any(sroot == rr or rr in sroot.parents for rr in repo_roots):
+                    return False
+            return True
+        except (sqlite3.Error, ValueError, OSError):
+            return False
 
     # -- search ---------------------------------------------------------------
 
@@ -1118,13 +1216,254 @@ class FtsIndex:
             result["freshness"] = after
             return result
 
+    def _symbol_fast_hits(
+        self,
+        con: sqlite3.Connection,
+        qsym: text_search.QualifiedSymbol,
+        *,
+        source: str,
+        limit: int,
+        timeout_s: float,
+    ) -> tuple[str, list[dict]]:
+        """Tier 0: B-tree exact & prefix lookup in `symbols` (<2 ms) for full method names."""
+        low = qsym.routine.lower()
+        where_extra = ""
+        extra_args: list = []
+        if source:
+            where_extra += " AND source = ?"
+            extra_args.append(source)
+        if qsym.kind and qsym.obj:
+            where_extra += " AND object_low = ?"
+            extra_args.append(f"{qsym.kind}.{qsym.obj}".lower())
+        elif qsym.obj:
+            where_extra += " AND (object_low = ? OR object_low LIKE ?)"
+            ol = qsym.obj.lower()
+            extra_args.extend([ol, f"%.{ol}"])
+        elif qsym.kind:
+            where_extra += " AND object_low LIKE ?"
+            extra_args.append(f"{qsym.kind.lower()}.%")
+        if qsym.module:
+            where_extra += " AND lower(module) = ?"
+            extra_args.append(qsym.module.lower())
+
+        order_sql = (
+            " ORDER BY export DESC,"
+            " CASE WHEN object LIKE 'CommonModule.%' THEN 0"
+            "      WHEN object LIKE 'Configuration%' THEN 1"
+            "      WHEN object LIKE 'Document.%' THEN 2"
+            "      WHEN object LIKE 'Catalog.%' THEN 3 ELSE 4 END,"
+            " length(name_low), object, module"
+        )
+        base_sql = (
+            "SELECT source, object, module, path, name, start_line, export"
+            " FROM symbols WHERE "
+        )
+
+        def _to_items(rows: list[tuple], *, base_score: float, exact: bool) -> list[dict]:
+            items: list[dict] = []
+            for src_name, obj, mod, abs_path, rt_name, start_line, exp in rows:
+                _s, rel = self.ws.source_of_path(Path(abs_path))
+                tag = "Экспорт " if exp else ""
+                items.append({
+                    "title": rt_name,
+                    "unit": "routine",
+                    "source": src_name,
+                    "object": obj,
+                    "path": rel,
+                    "line": start_line,
+                    "snippet": f"{tag}[{rt_name}] ({obj} ▸ {mod})",
+                    "score": base_score,
+                    "exact_symbol": exact,
+                    "_abs": abs_path,
+                })
+            return items
+
+        _set_deadline(con, timeout_s)
+        try:
+            exact_rows = con.execute(
+                base_sql + "name_low = ?" + where_extra + order_sql + " LIMIT ?",
+                [low, *extra_args, max(1, limit)],
+            ).fetchall()
+            if exact_rows:
+                return "symbol_exact", _to_items(exact_rows, base_score=1000.0, exact=True)
+            if len(low) >= 4:
+                hi = low[:-1] + chr(ord(low[-1]) + 1)
+                pref_rows = con.execute(
+                    base_sql + "name_low >= ? AND name_low < ?" + where_extra + order_sql + " LIMIT ?",
+                    [low, hi, *extra_args, max(1, limit)],
+                ).fetchall()
+                if pref_rows:
+                    return "symbol_prefix", _to_items(pref_rows, base_score=500.0, exact=False)
+        except sqlite3.OperationalError:
+            return "", []
+        finally:
+            con.set_progress_handler(None, 0)
+        return "", []
+
+    def _trigram_search_hits(
+        self,
+        con: sqlite3.Connection,
+        raw_tokens: list[str],
+        *,
+        source: str,
+        limit: int,
+        timeout_s: float,
+    ) -> list[dict]:
+        """Fast substring match on routine names via `symbol_trigrams` FTS5 (1–3 ms)."""
+        # Prefer longest identifier-like tokens (>=3 chars) for trigram substring lookup.
+        cands = sorted(
+            [t for t in raw_tokens if len(t) >= 3],
+            key=lambda t: (-int(text_search.is_identifier_like(t)), -len(t)),
+        )[:2]
+        if not cands:
+            return []
+        _set_deadline(con, timeout_s)
+        out: list[dict] = []
+        seen: set[tuple] = set()
+        try:
+            for tok in cands:
+                tq = text_search.trigram_query(tok)
+                if not tq:
+                    continue
+                low = tok.lower()
+                sql = (
+                    "SELECT s.source, s.object, s.module, s.path, s.name, s.start_line, s.export"
+                    " FROM symbol_trigrams t JOIN symbols s ON s.id = t.rowid"
+                    " WHERE symbol_trigrams MATCH ? AND s.name_low LIKE ?"
+                )
+                args: list = [tq, f"%{low}%"]
+                if source:
+                    sql += " AND s.source = ?"
+                    args.append(source)
+                sql += (
+                    " ORDER BY s.export DESC, length(s.name_low),"
+                    " CASE WHEN s.object LIKE 'CommonModule.%' THEN 0"
+                    "      WHEN s.object LIKE 'Document.%' THEN 1"
+                    "      WHEN s.object LIKE 'Catalog.%' THEN 2 ELSE 3 END"
+                    " LIMIT ?"
+                )
+                args.append(max(1, limit))
+                rows = con.execute(sql, args).fetchall()
+                for src_name, obj, mod, abs_path, rt_name, start_line, exp in rows:
+                    _s, rel = self.ws.source_of_path(Path(abs_path))
+                    key = ("routine", src_name, obj, rt_name, rel, start_line)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    tag = "Экспорт " if exp else ""
+                    out.append({
+                        "title": rt_name,
+                        "unit": "routine",
+                        "source": src_name,
+                        "object": obj,
+                        "path": rel,
+                        "line": start_line,
+                        "snippet": f"{tag}[{rt_name}] ({obj} ▸ {mod})",
+                        "score": 200.0,
+                        "_abs": abs_path,
+                    })
+                if len(out) >= limit:
+                    break
+        except sqlite3.OperationalError:
+            return out
+        finally:
+            con.set_progress_handler(None, 0)
+        return out[:limit]
+
+    def _query_fts_table(
+        self,
+        con: sqlite3.Connection,
+        tbl: str,
+        unit_kind: str,
+        match_expr: str,
+        *,
+        fetch_limit: int,
+        sql_offset: int,
+        timeout_s: float,
+    ) -> tuple[list[tuple], bool]:
+        """Run one FTS5 MATCH on `units_routine` or `units_object` (no `body`, no UNINDEXED filter)."""
+        _set_deadline(con, timeout_s)
+        try:
+            rows = con.execute(
+                "SELECT display, source, object, path, line,"
+                f"       snippet({tbl}, -1, '[', ']', '…', 12) AS snip,"
+                f"       bm25({tbl}, {_BM25_WEIGHTS}) AS rank,"
+                "       exact_name, title, tokens, documentation"
+                f" FROM {tbl} WHERE {tbl} MATCH ? ORDER BY rank LIMIT ? OFFSET ?",
+                (match_expr, fetch_limit, sql_offset),
+            ).fetchall()
+            return [(r[0], unit_kind, r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10])
+                    for r in rows], False
+        except sqlite3.OperationalError as exc:
+            if "interrupted" in str(exc).lower():
+                return [], True
+            raise
+        finally:
+            con.set_progress_handler(None, 0)
+
+    def _count_fts_capped(
+        self,
+        con: sqlite3.Connection,
+        tables: list[tuple[str, str]],
+        match_expr: str,
+        *,
+        timeout_s: float,
+    ) -> tuple[int, bool]:
+        """Bounded count up to `_COUNT_CAP + 1` so wide OR tiers never burn seconds on COUNT(*)."""
+        if timeout_s <= 0.1:
+            return 0, True
+        total = 0
+        capped = False
+        _set_deadline(con, timeout_s)
+        try:
+            for tbl, _uk in tables:
+                remain = (_COUNT_CAP + 1) - total
+                if remain <= 0:
+                    capped = True
+                    break
+                n = con.execute(
+                    f"SELECT count(*) FROM (SELECT 1 FROM {tbl} WHERE {tbl} MATCH ? LIMIT ?)",
+                    (match_expr, remain),
+                ).fetchone()[0]
+                total += n
+                if total > _COUNT_CAP:
+                    total = _COUNT_CAP
+                    capped = True
+                    break
+        except sqlite3.OperationalError:
+            return total, True
+        finally:
+            con.set_progress_handler(None, 0)
+        return total, capped
+
+    def _lookup_file_mtimes(self, con: sqlite3.Connection, rel_paths: list[str]) -> dict[str, float]:
+        """Targeted `files` lookup ONLY for the final returned paths (0.1 ms vs 587 ms full dump)."""
+        candidates: list[str] = []
+        seen: set[str] = set()
+        for rel in rel_paths:
+            for s in self.ws.fts_sources:
+                cand = str(s.files_root / rel)
+                if cand not in seen:
+                    seen.add(cand)
+                    candidates.append(cand)
+        if not candidates:
+            return {}
+        out: dict[str, float] = {}
+        for i in range(0, len(candidates), 400):
+            chunk = candidates[i: i + 400]
+            marks = ",".join("?" for _ in chunk)
+            for p, mt in con.execute(f"SELECT path, mtime FROM files WHERE path IN ({marks})", chunk):
+                out[p] = mt
+        return out
+
     def _search_current(self, query: str, *, limit: int = 20, unit: str = "", source: str = "",
                         offset: int = 0) -> dict:
         if not fts_available():
             return {"error": "FTS5 недоступен в этой сборке Python (sqlite3 без fts5).",
                     "fts_available": False, "ready": False}
-        match = _fts_query(query)
-        if not match:
+        tiers = text_search.build_tiered_queries(query)
+        qsym = text_search.parse_qualified_symbol(query)
+        if not tiers and qsym is None:
             return {"error": "Пустой запрос."}
         if self._built_at() is None:
             # индекс ещё не построен/не докоммичен: запускаем фон и честно сообщаем «не готов»,
@@ -1134,76 +1473,218 @@ class FtsIndex:
                     "note": "Индекс поиска строится в фоне — используйте search_code или "
                             "повторите запрос чуть позже."}
         self.ensure_background()  # неблокирующий инкрементальный рефреш по TTL (в фоне)
-        con = _connect(self.path)
+
+        norm_unit = (unit or "").strip().lower()
+        if norm_unit == "routine":
+            tables = [("units_routine", "routine")]
+        elif norm_unit == "object":
+            tables = [("units_object", "object")]
+        elif norm_unit:
+            return {"error": f"Неизвестный unit='{unit}'. Допустимо: 'routine', 'object' или пусто."}
+        else:
+            tables = [("units_routine", "routine"), ("units_object", "object")]
+
+        src_tag_val = text_search.source_tag(source) if source else ""
+        start_offset = max(0, offset)
+        lim = max(1, limit)
+        want_window = start_offset + lim
+        rerank = start_offset < 1000
+        fetch_limit = min(400, max(50, want_window * 4)) if rerank else lim
+        min_sufficient = min(want_window, max(lim, 5))
+
+        t_start = time.monotonic()
+        total_deadline = t_start + _FTS_TOTAL_TIMEOUT
+        query_low = query.strip().lower()
+        terms = text_search.query_terms(query)
+        raw_toks = text_search.raw_query_tokens(query)
+
+        merged: list[dict] = []
+        index_by_key: dict[tuple, int] = {}
+        winning_tier = ""
+        winning_match = ""
+        timed_out = False
+
+        def _add_item(item: dict) -> None:
+            key = (item["unit"], item["source"], item["object"],
+                   item["title"], item["path"], int(item["line"]))
+            existing = index_by_key.get(key)
+            if existing is not None:
+                # Preserve Tier 0 top position, but upgrade synthetic snippet with FTS snippet.
+                if merged[existing].get("exact_symbol") and not item.get("exact_symbol"):
+                    if item.get("snippet"):
+                        merged[existing]["snippet"] = item["snippet"]
+                return
+            index_by_key[key] = len(merged)
+            merged.append(item)
+
+        con = _connect(self.path, readonly=True)
         try:
-            _ensure_schema(con)
-            where = "units MATCH ?"
-            args: list = [match]
-            if unit:
-                where += " AND unit = ?"
-                args.append(unit)
-            if source:
-                where += " AND source = ?"
-                args.append(source)
-            where_args = list(args)
-            # BM25 first narrows the corpus; the deterministic second pass needs a wider window
-            # to reward exact FQN/title hits and candidates covering more meaningful query terms.
-            # Deep pagination keeps the old direct path instead of reading an unbounded prefix.
-            rerank = max(0, offset) < 1000
-            fetch_limit = min(2000, max(50, (max(0, offset) + max(1, limit)) * 8))
-            args.append(fetch_limit if rerank else max(1, limit))
-            args.append(0 if rerank else max(0, offset))
-            rows = con.execute(
-                "SELECT display, unit, source, object, path, line,"
-                "       snippet(units, -1, '[', ']', '…', 12) AS snip,"
-                "       bm25(units, 12.0, 6.0, 4.0, 1.0) AS rank,"
-                "       title, tokens, documentation, body"
-                f" FROM units WHERE {where} ORDER BY rank LIMIT ? OFFSET ?",
-                args,
-            ).fetchall()
+            # Tier 0: instant B-tree lookup on `symbols` for single / qualified method names.
+            if norm_unit != "object" and qsym is not None and start_offset < 200:
+                rem = total_deadline - time.monotonic()
+                if rem > 0.2:
+                    t0_name, sym_items = self._symbol_fast_hits(
+                        con, qsym, source=source, limit=min(100, want_window * 2),
+                        timeout_s=min(_FTS_TIER_TIMEOUT, rem),
+                    )
+                    if sym_items:
+                        winning_tier = t0_name
+                        winning_match = f"symbols:{qsym.raw}"
+                        for it in sym_items:
+                            _add_item(it)
+
+            # Tiers 1..5: FTS5 cascade from exact whole-token AND to bounded sub-word fallback.
+            fts_match_for_count = ""
+            trigram_tried = False
+            for tier_name, base_expr in tiers:
+                if len(merged) >= min_sufficient:
+                    break
+                # Before dropping to sub-word splits, try `symbol_trigrams` (1–3 ms) on routines.
+                if tier_name.startswith("subword_") and not trigram_tried and norm_unit != "object":
+                    trigram_tried = True
+                    rem = total_deadline - time.monotonic()
+                    if rem > 0.3 and raw_toks:
+                        tri_items = self._trigram_search_hits(
+                            con, raw_toks, source=source,
+                            limit=min(100, want_window * 2),
+                            timeout_s=min(_FTS_TIER_TIMEOUT, rem),
+                        )
+                        if tri_items:
+                            if not winning_tier:
+                                winning_tier = "trigram"
+                                winning_match = f"trigram:{' '.join(raw_toks[:2])}"
+                            for it in tri_items:
+                                _add_item(it)
+                            if len(merged) >= min_sufficient:
+                                break
+
+                rem = total_deadline - time.monotonic()
+                if rem <= 0.15:
+                    timed_out = True
+                    break
+
+                scoped = text_search.scope_fts_match(base_expr, source_tag_val=src_tag_val)
+                tier_rows: list[tuple] = []
+                per_tbl_timeout = min(_FTS_TIER_TIMEOUT, rem / max(1, len(tables)))
+                for tbl, uk in tables:
+                    rows_t, hit_to = self._query_fts_table(
+                        con, tbl, uk, scoped,
+                        fetch_limit=fetch_limit,
+                        sql_offset=0 if rerank else start_offset,
+                        timeout_s=per_tbl_timeout,
+                    )
+                    if hit_to:
+                        timed_out = True
+                    tier_rows.extend(rows_t)
+
+                if tier_rows:
+                    if rerank:
+                        tier_rows.sort(
+                            key=lambda r: _fts_rerank_key_fast(
+                                r, query_low=query_low, qsym=qsym, terms=terms
+                            ),
+                            reverse=True,
+                        )
+                    if not winning_tier:
+                        winning_tier = tier_name
+                        winning_match = scoped
+                    fts_match_for_count = scoped
+                    for r in tier_rows:
+                        _add_item({
+                            "title": r[0],
+                            "unit": r[1],
+                            "source": r[2],
+                            "object": r[3],
+                            "path": r[4],
+                            "line": r[5],
+                            "snippet": r[6],
+                            "score": round(-float(r[7] or 0.0), 3),
+                        })
+
+            # If still empty and trigram wasn't tried yet (e.g. single short identifier with no subwords)
+            if not merged and not trigram_tried and norm_unit != "object" and raw_toks:
+                rem = total_deadline - time.monotonic()
+                if rem > 0.2:
+                    tri_items = self._trigram_search_hits(
+                        con, raw_toks, source=source,
+                        limit=min(100, want_window * 2),
+                        timeout_s=min(_FTS_TIER_TIMEOUT, rem),
+                    )
+                    if tri_items:
+                        winning_tier = "trigram"
+                        winning_match = f"trigram:{' '.join(raw_toks[:2])}"
+                        for it in tri_items:
+                            _add_item(it)
+
+            built_at_row = con.execute("SELECT value FROM meta WHERE key='built_at'").fetchone()
+            built_at = built_at_row[0] if built_at_row else None
+
             if rerank:
-                rows.sort(key=lambda row: _fts_rerank_key(row, query), reverse=True)
-                rows = rows[max(0, offset): max(0, offset) + max(1, limit)]
-            built_at = dict(con.execute("SELECT key, value FROM meta")).get("built_at")
-            # Полный счёт совпадений: без него `match_count` читался как «столько и есть», хотя
-            # это лишь размер окна (limit). Тот же MATCH и те же фильтры, без ORDER BY/LIMIT.
-            total = con.execute(f"SELECT count(*) FROM units WHERE {where}",
-                                where_args).fetchone()[0]
-            # Файлы юнитов сверяем с индексом: путь и строка могли уехать после правки, и
-            # выдавать их как факт нельзя — остальные тулы такую сверку уже делают.
-            idx_mtimes = dict(con.execute("SELECT path, mtime FROM files"))
+                page = merged[start_offset: start_offset + lim]
+            else:
+                page = merged[:lim]
+
+            total = len(merged)
+            total_capped = False
+            if fts_match_for_count and (len(merged) >= fetch_limit or not rerank):
+                rem = total_deadline - time.monotonic()
+                cnt, capped = self._count_fts_capped(
+                    con, tables, fts_match_for_count, timeout_s=min(1.5, rem)
+                )
+                total = max(total, cnt)
+                total_capped = capped
+
+            idx_mtimes = self._lookup_file_mtimes(con, [it["path"] for it in page])
         except sqlite3.OperationalError as exc:
             return {"error": f"Ошибка запроса FTS: {exc}"}
         finally:
             if con is not None:
                 con.close()
+
         results = []
-        for r in rows:
-            abs_path = None
-            for s in self.ws.fts_sources:
-                cand = s.files_root / r[4]
-                if str(cand) in idx_mtimes:
-                    abs_path = str(cand)
-                    break
+        for it in page:
+            abs_path = it.pop("_abs", None)
+            if not abs_path:
+                for s in self.ws.fts_sources:
+                    cand = str(s.files_root / it["path"])
+                    if cand in idx_mtimes:
+                        abs_path = cand
+                        break
             stale = _is_stale(abs_path, idx_mtimes.get(abs_path)) if abs_path else False
-            results.append({
-                "title": r[0], "unit": r[1], "source": r[2], "object": r[3],
-                "path": r[4], "line": r[5], "snippet": r[6],
-                "score": round(-r[7], 3),  # bm25: меньше = лучше; наружу — больше = лучше
+            row_out = {
+                "title": it["title"],
+                "unit": it["unit"],
+                "source": it["source"],
+                "object": it["object"],
+                "path": it["path"],
+                "line": it["line"],
+                "snippet": it["snippet"],
+                "score": it["score"],
                 **({"stale": True} if stale else {}),
-            })
-        return {
+            }
+            results.append(row_out)
+
+        out: dict = {
             "query": query,
-            "match": match,
+            "match": winning_match or (tiers[0][1] if tiers else ""),
+            "match_tier": winning_tier or "none",
             "ready": True,
             "built_at": built_at,
-            "total_matches": total,          # сколько совпадений ВСЕГО
-            "match_count": len(rows),        # сколько отдано в этом окне
-            "offset": max(0, offset),
-            "truncated": max(0, offset) + len(rows) < total,
+            "total_matches": total,
+            "match_count": len(results),
+            "offset": start_offset,
+            "truncated": total_capped or (start_offset + len(results) < total),
             "results": results,
         }
-
+        if total_capped:
+            out["total_matches_capped"] = True
+        if timed_out:
+            out["degraded"] = "fts_timeout"
+            out["note"] = (
+                "Достигнут лимит времени FTS-поиска; возвращены лучшие найденные результаты. "
+                "Для точного поиска используйте полное имя метода, find_routine или search_code."
+            )
+        return out
 
     # -- symbols/calls: ответы SQL-выборкой вместо текстового скана -------------
 
@@ -1212,7 +1693,7 @@ class FtsIndex:
         if self._built_at() is None:
             return False
         try:
-            con = _connect(self.path)
+            con = _connect(self.path, readonly=True)
             try:
                 return bool(con.execute("SELECT 1 FROM symbols LIMIT 1").fetchone())
             finally:
@@ -1234,7 +1715,7 @@ class FtsIndex:
         if not names:
             return out
         try:
-            con = _connect(self.path)
+            con = _connect(self.path, readonly=True)
         except sqlite3.Error:
             return out
         try:
@@ -1307,7 +1788,7 @@ class FtsIndex:
         if not self.has_symbols():
             return None
         try:
-            con = _connect(self.path)
+            con = _connect(self.path, readonly=True)
             try:
                 rows = con.execute(
                     "SELECT source, object, module, path, name, override_mode, override_target,"
@@ -1330,37 +1811,81 @@ class FtsIndex:
                         "_abs": path, "_stale": _is_stale(path, idx_mtime)})
         return out
 
-    def declarations(self, name: str, *, exported_only: bool = False,
-                     substring: bool = False) -> list[dict] | None:
+    def declarations(
+        self,
+        name: str,
+        *,
+        exported_only: bool = False,
+        substring: bool = False,
+        source_names: set[str] | None = None,
+        kind: str = "",
+        object_name: str = "",
+        object_hint: str = "",
+        module_hint: str = "",
+    ) -> list[dict] | None:
         """Где объявлена рутина с этим именем — из индекса (None, если индекса нет).
 
-        substring=True — поиск по ЧАСТИ имени: сообщение об ошибке инструмента предлагало
-        «find_routine покажет объявления по подстроке имени», но такого режима не было (в SQL
-        стояло точное равенство), и штатный путь восстановления агента после опечатки вёл в
-        тупик «не найдено»."""
+        Все фильтры (`source_names`, `kind`, `object_name`, `object_hint`, `module_hint`)
+        уходят прямо в SQL (индексы `symbols_name`, `symbols_object`, `symbols_obj_name`),
+        а `substring=True` при длине >=3 ускоряется через `symbol_trigrams` (1–3 мс)."""
         if not self.has_symbols():
             return None
+        low = name.lower()
         try:
-            con = _connect(self.path)
+            con = _connect(self.path, readonly=True)
+            _set_deadline(con, _SYM_TIMEOUT)
             try:
-                sql = ("SELECT source, object, module, path, name, start_line, end_line, export,"
-                       "       directive,"
-                       "       (SELECT mtime FROM files WHERE files.path = symbols.path)"
-                       " FROM symbols WHERE name_low " + ("LIKE ?" if substring else "= ?"))
+                use_tri = substring and len(low) >= 3
+                tq = text_search.trigram_query(low) if use_tri else None
+                if tq:
+                    from_sql = " FROM symbol_trigrams t JOIN symbols s ON s.id = t.rowid"
+                    where_parts = ["symbol_trigrams MATCH ?", "s.name_low LIKE ?"]
+                    args: list = [tq, f"%{low}%"]
+                else:
+                    from_sql = " FROM symbols s"
+                    if substring:
+                        where_parts = ["s.name_low LIKE ?"]
+                        args = [f"%{low}%"]
+                    else:
+                        where_parts = ["s.name_low = ?"]
+                        args = [low]
+
                 if exported_only:
-                    sql += " AND export = 1"
-                # Порядок значимости, а не алфавита: экспортные и общие модули выше — иначе
-                # окно из 50 строк у популярного имени целиком уходило на первые по алфавиту
-                # виды (AccumulationRegister/BusinessProcess), а Document/CommonModule были
-                # недостижимы ни при каких параметрах.
-                sql += (" ORDER BY export DESC,"
-                        " CASE WHEN object LIKE 'CommonModule.%' THEN 0"
-                        "      WHEN object LIKE 'Configuration%' THEN 1"
-                        "      WHEN object LIKE 'Document.%' THEN 2"
-                        "      WHEN object LIKE 'Catalog.%' THEN 3 ELSE 4 END, object, module")
-                needle = f"%{name.lower()}%" if substring else name.lower()
-                rows = con.execute(sql, (needle,)).fetchall()
+                    where_parts.append("s.export = 1")
+                if source_names:
+                    marks = ",".join("?" for _ in source_names)
+                    where_parts.append(f"s.source IN ({marks})")
+                    args.extend(sorted(source_names))
+                if kind and object_name:
+                    where_parts.append("s.object_low = ?")
+                    args.append(f"{kind}.{object_name}".lower())
+                elif kind:
+                    where_parts.append("s.object_low LIKE ?")
+                    args.append(f"{kind.lower()}.%")
+                if object_hint:
+                    hl = object_hint.strip().lower()
+                    where_parts.append("s.object_low LIKE ?")
+                    args.append(f"%{hl}%")
+                if module_hint:
+                    where_parts.append("lower(s.module) = ?")
+                    args.append(module_hint.strip().lower())
+
+                sql = (
+                    "SELECT s.source, s.object, s.module, s.path, s.name,"
+                    "       s.start_line, s.end_line, s.export, s.directive,"
+                    "       (SELECT mtime FROM files WHERE files.path = s.path)"
+                    + from_sql
+                    + " WHERE " + " AND ".join(where_parts)
+                    + " ORDER BY s.export DESC,"
+                    " CASE WHEN s.object LIKE 'CommonModule.%' THEN 0"
+                    "      WHEN s.object LIKE 'Configuration%' THEN 1"
+                    "      WHEN s.object LIKE 'Document.%' THEN 2"
+                    "      WHEN s.object LIKE 'Catalog.%' THEN 3 ELSE 4 END,"
+                    " s.object, s.module"
+                )
+                rows = con.execute(sql, args).fetchall()
             finally:
+                con.set_progress_handler(None, 0)
                 con.close()
         except sqlite3.Error:
             return None
@@ -1374,6 +1899,87 @@ class FtsIndex:
                         "_abs": path, "_stale": _is_stale(path, idx_mtime)})
         return out
 
+    def suggest_similar_names(
+        self,
+        name: str,
+        *,
+        kind: str = "",
+        object_name: str = "",
+        object_hint: str = "",
+        source_names: set[str] | None = None,
+        limit: int = 5,
+    ) -> list[str]:
+        """Fast `did_you_mean` suggestions (<5 ms) via B-tree prefix shrinking & `symbol_trigrams`."""
+        low = (name or "").strip().lower()
+        if len(low) < 4 or not self.has_symbols():
+            return []
+        where_extra = ""
+        extra_args: list = []
+        if source_names:
+            marks = ",".join("?" for _ in source_names)
+            where_extra += f" AND s.source IN ({marks})"
+            extra_args.extend(sorted(source_names))
+        if kind and object_name:
+            where_extra += " AND s.object_low = ?"
+            extra_args.append(f"{kind}.{object_name}".lower())
+        elif kind:
+            where_extra += " AND s.object_low LIKE ?"
+            extra_args.append(f"{kind.lower()}.%")
+        if object_hint:
+            where_extra += " AND s.object_low LIKE ?"
+            extra_args.append(f"%{object_hint.strip().lower()}%")
+
+        found: list[str] = []
+        seen: set[str] = {low}
+        try:
+            con = _connect(self.path, readonly=True)
+            _set_deadline(con, 2.0)
+            try:
+                # 1) Exact substring in trigrams (e.g. `ТоварыПоЗаказу` -> `ТекстЗапросаТоварыПоЗаказу`)
+                tq = text_search.trigram_query(low)
+                if tq:
+                    for (rt_name,) in con.execute(
+                        "SELECT DISTINCT s.name FROM symbol_trigrams t"
+                        " JOIN symbols s ON s.id = t.rowid"
+                        f" WHERE symbol_trigrams MATCH ? AND s.name_low LIKE ?{where_extra}"
+                        " ORDER BY length(s.name_low) LIMIT ?",
+                        [tq, f"%{low}%", *extra_args, limit],
+                    ):
+                        if rt_name.lower() not in seen:
+                            seen.add(rt_name.lower())
+                            found.append(rt_name)
+                # 2) Progressive prefix shrinking on B-tree `symbols_name`
+                #    (catches extra suffix/typo like `...КодовТНВЭДиВидаСтавки` -> `...КодовТНВЭД`)
+                if len(found) < limit:
+                    plen = len(low)
+                    tried_lens: set[int] = set()
+                    while plen >= 6 and len(found) < limit:
+                        plen = max(6, int(plen * 0.78))
+                        if plen in tried_lens:
+                            break
+                        tried_lens.add(plen)
+                        pref = low[:plen]
+                        hi = pref[:-1] + chr(ord(pref[-1]) + 1)
+                        for (rt_name,) in con.execute(
+                            "SELECT DISTINCT s.name FROM symbols s"
+                            f" WHERE s.name_low >= ? AND s.name_low < ?{where_extra}"
+                            " ORDER BY abs(length(s.name_low) - ?) LIMIT ?",
+                            [pref, hi, *extra_args, len(low), limit],
+                        ):
+                            if rt_name.lower() not in seen:
+                                seen.add(rt_name.lower())
+                                found.append(rt_name)
+                                if len(found) >= limit:
+                                    break
+                        if plen == 6:
+                            break
+            finally:
+                con.set_progress_handler(None, 0)
+                con.close()
+        except sqlite3.Error:
+            return found[:limit]
+        return found[:limit]
+
     def call_totals(self, names: list[str], *, source_names: set[str] | None = None,
                     kinds: set[str] | None = None, hint: str = "") -> dict[str, dict]:
         """Полная статистика мест вызова: {имя: {rows, distinct_callers, by_object[...]}}.
@@ -1386,7 +1992,7 @@ class FtsIndex:
         if not names or not self.has_symbols():
             return out
         try:
-            con = _connect(self.path)
+            con = _connect(self.path, readonly=True)
         except sqlite3.Error:
             return out
         try:
@@ -1437,7 +2043,7 @@ class FtsIndex:
         if not self.has_symbols():
             return False
         try:
-            con = _connect(self.path)
+            con = _connect(self.path, readonly=True)
             try:
                 low = name.lower()
                 if con.execute("SELECT 1 FROM symbols WHERE name_low=? LIMIT 1",
@@ -1455,7 +2061,7 @@ class FtsIndex:
         if not names:
             return {}
         try:
-            con = _connect(self.path)
+            con = _connect(self.path, readonly=True)
         except sqlite3.Error:
             return {}
         try:
@@ -1481,29 +2087,55 @@ def _fts_query(query: str) -> str:
     return text_search.fts_query(query)
 
 
-def _fts_rerank_key(row: tuple, query: str) -> tuple:
-    """Stable, non-ML second-stage key over a BM25 candidate window.
+def _fts_rerank_key_fast(
+    row: tuple,
+    *,
+    query_low: str,
+    qsym: text_search.QualifiedSymbol | None,
+    terms: list[str],
+) -> tuple:
+    """Fast, body-free second-stage key over a BM25 candidate window.
 
-    Exact ``Owner.Method`` and method-name queries must beat routines merely mentioning the
-    method.  Natural-language queries prefer candidates covering more significant terms and
-    terms present in the documentation header, then fall back to the original BM25 score.
+    Row tuple: (display, unit, source, object, path, line, snip, rank,
+                exact_name, title, tokens, documentation).
+    Never reads or tokenizes 40KB `body` in Python.
     """
     display = str(row[0] or "")
     owner = str(row[3] or "")
-    q = query.strip().lower()
-    title = display.lower()
+    title_low = display.lower()
     owner_low = owner.lower()
     owner_short = owner_low.split(".", 1)[-1]
-    full_names = {title, f"{owner_low}.{title}", f"{owner_short}.{title}"}
-    exact_full = int(q in full_names)
-    exact_title = int(q.rsplit(".", 1)[-1] == title)
+    full_names = {title_low, f"{owner_low}.{title_low}", f"{owner_short}.{title_low}"}
+    exact_full = int(query_low in full_names)
+    if not exact_full and qsym is not None:
+        rt_match = qsym.routine.lower() == title_low
+        obj_match = (
+            not qsym.obj
+            or qsym.obj.lower() in (owner_low, owner_short)
+        )
+        kind_match = not qsym.kind or owner_low.startswith(f"{qsym.kind.lower()}.")
+        exact_full = int(rt_match and obj_match and kind_match)
+    exact_title = int(
+        (qsym.routine.lower() == title_low) if qsym is not None
+        else (query_low.rsplit(".", 1)[-1] == title_low)
+    )
 
-    terms = text_search.query_terms(query)
+    # Light columns only: exact_name (8), title (9), tokens (10), documentation (11).
     coverage = text_search.term_coverage(terms, row[8], row[9], row[10], row[11])
-    documentation_hits = text_search.term_coverage(terms, row[10])
+    documentation_hits = text_search.term_coverage(terms, row[11])
     title_hits = text_search.term_coverage(terms, row[8], row[9])
     bm25_score = -float(row[7] or 0.0)  # SQLite: lower rank is better.
     return exact_full, exact_title, coverage, documentation_hits, title_hits, bm25_score
+
+
+def _fts_rerank_key(row: tuple, query: str) -> tuple:
+    """Compatibility wrapper for direct unit tests."""
+    return _fts_rerank_key_fast(
+        row,
+        query_low=query.strip().lower(),
+        qsym=text_search.parse_qualified_symbol(query),
+        terms=text_search.query_terms(query),
+    )
 
 
 # Per-workspace index cache (keyed by root; the Workspace object may be re-created).

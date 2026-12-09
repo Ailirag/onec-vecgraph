@@ -104,10 +104,20 @@ def _make_sample_edt(root: Path) -> Path:
 def _dump_db_contents(db_path: Path) -> dict:
     con = sqlite3.connect(str(db_path))
     try:
-        units = sorted(
+        routines = sorted(
             con.execute(
-                "SELECT title, tokens, documentation, body, display, unit, source, object, path, line FROM units"
+                "SELECT exact_name, title, tokens, documentation, body, source_tag,"
+                " display, source, object, path, line FROM units_routine"
             ).fetchall()
+        )
+        objects = sorted(
+            con.execute(
+                "SELECT exact_name, title, tokens, documentation, body, source_tag,"
+                " display, source, object, path, line FROM units_object"
+            ).fetchall()
+        )
+        trigrams = sorted(
+            con.execute("SELECT name, object FROM symbol_trigrams").fetchall()
         )
         symbols = sorted(
             con.execute(
@@ -124,7 +134,15 @@ def _dump_db_contents(db_path: Path) -> dict:
         )
         files = sorted(con.execute("SELECT path, mtime, kind FROM files").fetchall())
         ver = con.execute("PRAGMA user_version").fetchone()[0]
-        return {"ver": ver, "units": units, "symbols": symbols, "calls": calls, "files": files}
+        return {
+            "ver": ver,
+            "routines": routines,
+            "objects": objects,
+            "trigrams": trigrams,
+            "symbols": symbols,
+            "calls": calls,
+            "files": files,
+        }
     finally:
         con.close()
 
@@ -139,12 +157,26 @@ def test_bsl_and_tokens_parity(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ONEC_RUST", "1")
     rs_clean = bsl_parser.strip_comments_strings(_TRICKY_BSL)
     rs_rts = [asdict(r) for r in bsl_parser.parse_module(_TRICKY_BSL)]
-    rs_tok = chunking.search_tokens("РассчитатьСебестоимостьПартии", "Catalog.Номенклатура", None)
+    rs_tok = chunking.search_tokens(
+        "РассчитатьСебестоимостьПартии",
+        "Catalog.Номенклатура",
+        "ДИТ_ЦенаБезДоставки",
+        "НДСРасчет HTTPЗапрос ТНВЭДКод",
+        "___",
+        None,
+    )
 
     monkeypatch.setenv("ONEC_RUST", "0")
     py_clean = bsl_parser.strip_comments_strings(_TRICKY_BSL)
     py_rts = [asdict(r) for r in bsl_parser.parse_module(_TRICKY_BSL)]
-    py_tok = chunking.search_tokens("РассчитатьСебестоимостьПартии", "Catalog.Номенклатура", None)
+    py_tok = chunking.search_tokens(
+        "РассчитатьСебестоимостьПартии",
+        "Catalog.Номенклатура",
+        "ДИТ_ЦенаБезДоставки",
+        "НДСРасчет HTTPЗапрос ТНВЭДКод",
+        "___",
+        None,
+    )
 
     assert rs_clean == py_clean
     assert rs_rts == py_rts

@@ -351,33 +351,66 @@ class HelpCatalog:
                 "seconds": round(time.monotonic() - started, 3)}
 
     def _search_text(self, query: str, platform_version: str, limit: int) -> dict | None:
-        match = text_search.fts_query(query)
-        if not match:
+        tiers = text_search.build_tiered_queries(query)
+        fallback = text_search.fts_query(query)
+        if not tiers and not fallback:
             return None
+        exprs = [expr for _name, expr in tiers]
+        if fallback and fallback not in exprs:
+            exprs.append(fallback)
         try:
             path, build = self._ensure_text_index(platform_version)
-            con = sqlite3.connect(str(path))
+            con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=15)
+            con.execute("PRAGMA query_only=ON")
+            con.execute("PRAGMA temp_store=MEMORY")
+            con.execute("PRAGMA cache_size=-16384")
+            deadline = time.monotonic() + 5.0
+            con.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 20000)
             try:
-                where = "docs MATCH ?"
-                args: list = [match]
-                if platform_version:
-                    where += " AND platform_version = ?"
-                    args.append(platform_version)
-                # BM25 supplies a cheap candidate set; coverage reranking below keeps a natural
-                # question's rare terms together (e.g. HTTP + PATCH + arbitrary method).
                 candidate_limit = min(500, max(100, max(1, limit) * 20))
-                rows = con.execute(
-                    "SELECT title, en_name, platform_version, help_kind,"
-                    " snippet(docs, -1, '[', ']', '…', 18),"
-                    " bm25(docs, 12.0, 8.0, 1.0, 0.0, 0.0, 0.0, 0.0) AS rank, body"
-                    f" FROM docs WHERE {where} ORDER BY rank LIMIT ?",
-                    [*args, candidate_limit],
-                ).fetchall()
-                rows.sort(key=lambda row: self._text_rerank_key(row, query), reverse=True)
-                rows = rows[:max(1, limit)]
-                total = con.execute(f"SELECT count(*) FROM docs WHERE {where}", args).fetchone()[0]
+                lim = max(1, limit)
+                rows: list[tuple] = []
+                seen_keys: set[tuple[str, str, str]] = set()
+                winning_expr = ""
+                for expr in exprs:
+                    if len(rows) >= lim or time.monotonic() > deadline:
+                        break
+                    where = "docs MATCH ?"
+                    args: list = [expr]
+                    if platform_version:
+                        where += " AND platform_version = ?"
+                        args.append(platform_version)
+                    batch = con.execute(
+                        "SELECT title, en_name, platform_version, help_kind,"
+                        " snippet(docs, -1, '[', ']', '…', 18),"
+                        " bm25(docs, 12.0, 8.0, 1.0, 0.0, 0.0, 0.0, 0.0) AS rank, body"
+                        f" FROM docs WHERE {where} ORDER BY rank LIMIT ?",
+                        [*args, candidate_limit],
+                    ).fetchall()
+                    if batch:
+                        batch.sort(key=lambda row: self._text_rerank_key(row, query), reverse=True)
+                        if not winning_expr:
+                            winning_expr = expr
+                        for r in batch:
+                            k = (str(r[0]), str(r[2]), str(r[3]))
+                            if k not in seen_keys:
+                                seen_keys.add(k)
+                                rows.append(r)
+                rows = rows[:lim]
+                total = len(rows)
+                if winning_expr:
+                    w_where = "docs MATCH ?"
+                    w_args: list = [winning_expr]
+                    if platform_version:
+                        w_where += " AND platform_version = ?"
+                        w_args.append(platform_version)
+                    total = max(
+                        total,
+                        con.execute(f"SELECT count(*) FROM docs WHERE {w_where}", w_args).fetchone()[0],
+                    )
                 meta = dict(con.execute("SELECT key, value FROM meta"))
             finally:
+                con.set_progress_handler(None, 0)
                 con.close()
         except sqlite3.Error:
             return None  # sqlite without FTS5/corrupt index: exact title search still works

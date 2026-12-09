@@ -857,7 +857,8 @@ def _merge_live_overrides(ws: Workspace, rows: list[dict]) -> list[dict]:
 
 
 def _merge_live_declarations(ws: Workspace, rows: list[dict], routine_name: str,
-                             exported_only: bool, srcs: list[LiteSource]) -> list[dict]:
+                             exported_only: bool, srcs: list[LiteSource], *,
+                             substring: bool = False) -> list[dict]:
     """Заменить строки индекса по «грязным»/расходящимся файлам на живой разбор.
 
     В набор входит и то, что ЗАКОММИЧЕНО после сборки индекса (`_behind_index_files`) — ровно
@@ -880,7 +881,9 @@ def _merge_live_declarations(ws: Workspace, rows: list[dict], routine_name: str,
             continue
         descr = describe_bsl_path(src, rel)
         for rt in routines_of(path):
-            if rt.name.lower() != low or (exported_only and not rt.export):
+            rt_low = rt.name.lower()
+            matched = (low in rt_low) if substring else (rt_low == low)
+            if not matched or (exported_only and not rt.export):
                 continue
             kept.append({"source": src_name, "object": descr.get("object"),
                          "module": descr.get("module"), "path": rel, "name": rt.name,
@@ -998,15 +1001,23 @@ def find_callers_batch(
     return out
 
 
-def _matches_object(row: dict, hint_low: str, kind: str, name: str) -> bool:
-    """Подходит ли строка объявления под сужение по объекту (`object_hint` либо kind+name)."""
+def _matches_object(row: dict, hint_low: str, kind: str, name: str,
+                    module_hint: str = "") -> bool:
+    """Подходит ли строка объявления под сужение по объекту (`object_hint`, `kind` или `kind+name`)."""
     obj = str(row.get("object") or "")
-    if kind and name and obj.lower() != f"{kind}.{name}".lower():
-        return False
-    if hint_low:
-        tail = obj.partition(".")[2].lower()
-        if hint_low not in obj.lower() and hint_low != tail:
+    obj_low = obj.lower()
+    if kind and name:
+        if obj_low != f"{kind}.{name}".lower():
             return False
+    elif kind:
+        if not obj_low.startswith(f"{kind.lower()}."):
+            return False
+    if hint_low:
+        tail = obj_low.partition(".")[2]
+        if hint_low not in obj_low and hint_low != tail:
+            return False
+    if module_hint and str(row.get("module") or "").lower() != module_hint.lower():
+        return False
     return True
 
 
@@ -1021,43 +1032,87 @@ def find_declarations(
     успели найти до обрезки по файлам-кандидатам»: у популярных имён вроде ПриСозданииНаСервере
     объявлений тысячи, и произвольная выборка вводила в заблуждение.
 
-    object_hint / kind+name сужают до конкретного объекта. Раньше их тут не было, хотя соседние
-    инструменты их принимают (find_callers — object_hint, read_routine и get_object — kind+name):
-    модель переносила интерфейс соседа и систематически получала «неизвестные аргументы» — в
-    чужом замере это четыре отказа из девяти прогонов на трёх разных задачах."""
+    Поддерживает квалифицированные имена (`Объект.Метод`, `Документ.Объект.Метод`,
+    `Объект.ФормаДокумента.Метод`), сужение по `object_hint`, `kind` (RU/EN) и `kind+name`.
+    """
+    from . import text_search
+
     srcs, err = ws.resolve_sources(source)
     if err:
         return {"error": err}
+
+    raw_routine = routine_name
+    module_hint = ""
+    if "." in routine_name:
+        qsym = text_search.parse_qualified_symbol(routine_name)
+        if qsym is not None and qsym.qualified:
+            routine_name = qsym.routine
+            if qsym.kind and not kind:
+                kind = qsym.kind
+            if qsym.obj:
+                if kind and not name:
+                    name = qsym.obj
+                elif not object_hint and not name:
+                    object_hint = qsym.obj
+            if qsym.module:
+                module_hint = qsym.module
+
+    if kind:
+        kind = text_search.KIND_ALIASES.get(kind.strip().lower(), kind.strip())
+
+    keep = {s.name for s in srcs}
+    hint_low = object_hint.strip().lower()
+    narrowed_by = (
+        f"{kind}.{name}" if kind and name
+        else (f"{kind} ({object_hint.strip()})" if kind and object_hint.strip()
+              else (kind or object_hint.strip()))
+    ) or None
+
+    idx_obj = None
+    indexed = None
     try:
         from . import fts as _fts
-        indexed = _fts.index_for(ws).declarations(
-            routine_name, exported_only=exported_only, substring=substring)
+        idx_obj = _fts.index_for(ws)
+        indexed = idx_obj.declarations(
+            routine_name,
+            exported_only=exported_only,
+            substring=substring,
+            source_names=keep if source else None,
+            kind=kind,
+            object_name=name,
+            object_hint=object_hint,
+            module_hint=module_hint,
+        )
     except Exception:  # noqa: BLE001
         indexed = None
+
     if indexed is not None:
-        keep = {s.name for s in srcs}
         indexed = [r for r in indexed if r.get("source") in keep]
         # Индекс — не истина: строки по изменённым/удалённым файлам выбрасываем и
         # доразбираем эти файлы живьём (иначе агент получает координаты чужого кода, а
         # только что добавленная рутина «не существует»).
-        indexed = _merge_live_declarations(ws, indexed, routine_name, exported_only, srcs)
-        # ПУСТОЙ ответ не авторитетен, только если индекс имени не знает (могли добавить после
-        # сборки). Если знает, а объявлений нет после фильтров — это корректный ноль, и полный
-        # скан ради него не нужен.
-        if not indexed and not _index_knows(ws, routine_name):
+        indexed = _merge_live_declarations(
+            ws, indexed, routine_name, exported_only, srcs, substring=substring
+        )
+        if narrowed_by or module_hint:
+            indexed = [
+                r for r in indexed
+                if _matches_object(r, hint_low, kind, name, module_hint=module_hint)
+            ]
+        # ПУСТОЙ ответ не авторитетен только если индекс не покрывает все источники через git
+        # и имени в индексе нет (в не-git копии файл могли отредактировать после сборки).
+        # Если все источники отслеживаются git (прод-контейнеры и git-репозитории), грязные
+        # и закоммиченные после сборки файлы уже разобраны выше -> пусто = доказанный ноль
+        # без 20-секундного ripgrep-скана.
+        git_auth = bool(idx_obj is not None and idx_obj.git_covers_all_sources())
+        if not indexed and not git_auth and not _index_knows(ws, routine_name):
             indexed = None
-    hint_low = object_hint.strip().lower()
-    narrowed_by = (f"{kind}.{name}" if kind and name else object_hint.strip()) or None
+
     if indexed is not None:
-        if narrowed_by:
-            indexed = [r for r in indexed if _matches_object(r, hint_low, kind, name)]
         offset = max(0, decl_offset)
         window = indexed[offset: offset + max(1, max_results)]
-        return {
-            "routine": routine_name,
-            # При сужении счёт относится к ОДНОМУ объекту, а не ко всей конфигурации. Без явного
-            # признака `narrowed_by` агент читал бы «declaration_count: 1» как «рутина объявлена
-            # один раз во всей базе» — молчаливая подмена смысла поля.
+        ans: dict = {
+            "routine": raw_routine,
             "narrowed_by": narrowed_by,
             "declaration_count": len(indexed),
             "declaration_scope": "object" if narrowed_by else "all_sources",
@@ -1067,9 +1122,22 @@ def find_declarations(
             "engine": "index",
             "declarations": window,
         }
+        if not indexed and idx_obj is not None:
+            sugg = idx_obj.suggest_similar_names(
+                routine_name,
+                kind=kind,
+                object_name=name,
+                object_hint=object_hint,
+                source_names=keep if source else None,
+            )
+            if sugg:
+                ans["did_you_mean"] = sugg
+        return ans
+
     pattern = (rf"^[ \t]*{_KW}[ \t]+\w*{re.escape(routine_name)}\w*[ \t]*\(" if substring
                else rf"^[ \t]*{_KW}[ \t]+{re.escape(routine_name)}[ \t]*\(")
-    files, truncated = _candidate_files(ws, pattern, srcs, None, cap=max_results * 4)
+    files, truncated = _candidate_files(ws, pattern, srcs, {kind} if kind else None,
+                                        cap=max_results * 4)
     rows: list[dict] = []
     for path in files:
         for rt in routines_of(path):
@@ -1082,13 +1150,15 @@ def find_declarations(
             src = next((s for s in ws.sources if s.name == src_name), None)
             descr = describe_bsl_path(src, rel) if src else {}
             row = {"source": src_name, "path": rel, **descr, **routine_row(path, rt)}
-            if (hint_low or (kind and name)) and not _matches_object(row, hint_low, kind, name):
+            if (narrowed_by or module_hint) and not _matches_object(
+                row, hint_low, kind, name, module_hint=module_hint
+            ):
                 continue
             rows.append(row)
             if len(rows) >= max_results:
-                return _decl_answer(routine_name, rows, truncated=True,
+                return _decl_answer(raw_routine, rows, truncated=True,
                                     narrowed_by=narrowed_by)
-    return _decl_answer(routine_name, rows, truncated=truncated, narrowed_by=narrowed_by)
+    return _decl_answer(raw_routine, rows, truncated=truncated, narrowed_by=narrowed_by)
 
 
 def _decl_answer(routine_name: str, rows: list[dict], *, truncated: bool,

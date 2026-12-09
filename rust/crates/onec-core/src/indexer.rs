@@ -12,13 +12,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::bsl;
 use crate::configurator;
 use crate::edt;
-use crate::tokens::{lower_1c, search_tokens};
+use crate::tokens::{lower_1c, search_tokens, source_tag};
 use crate::walk::{
     describe_bsl_path, list_objects, path_mtime, source_of_path, walk_bsl_files, IndexSource,
 };
 use crate::xml_dom::read_text_universal;
 
-pub const SCHEMA_VERSION: i32 = 9;
+pub const SCHEMA_VERSION: i32 = 10;
 const BODY_CAP_CHARS: usize = 40_000;
 const DOC_HEAD_LINES: usize = 40;
 const CHUNK_SIZE: usize = 512;
@@ -50,10 +50,12 @@ pub struct BuildMeta {
 }
 
 struct FtsUnitRow {
+    exact_name: String,
     title: String,
     tokens: String,
     documentation: String,
     body: String,
+    source_tag: String,
     display: String,
     unit: &'static str,
     source: String,
@@ -163,6 +165,8 @@ const CREATE_SECONDARY_INDEXES_SQL: &str = "
 CREATE INDEX IF NOT EXISTS unit_map_path ON unit_map(path);
 CREATE INDEX IF NOT EXISTS symbols_name ON symbols(name_low);
 CREATE INDEX IF NOT EXISTS symbols_path ON symbols(path);
+CREATE INDEX IF NOT EXISTS symbols_object ON symbols(object_low);
+CREATE INDEX IF NOT EXISTS symbols_obj_name ON symbols(object_low, name_low);
 CREATE INDEX IF NOT EXISTS symbols_override ON symbols(override_target_low);
 CREATE INDEX IF NOT EXISTS calls_qualifier ON calls(qualifier_low);
 CREATE INDEX IF NOT EXISTS calls_method ON calls(method_low);
@@ -173,6 +177,8 @@ const DROP_SECONDARY_INDEXES_SQL: &str = "
 DROP INDEX IF EXISTS unit_map_path;
 DROP INDEX IF EXISTS symbols_name;
 DROP INDEX IF EXISTS symbols_path;
+DROP INDEX IF EXISTS symbols_object;
+DROP INDEX IF EXISTS symbols_obj_name;
 DROP INDEX IF EXISTS symbols_override;
 DROP INDEX IF EXISTS calls_qualifier;
 DROP INDEX IF EXISTS calls_method;
@@ -189,18 +195,27 @@ pub fn ensure_schema(con: &Connection) -> Result<(), String> {
     con.execute_batch(&format!(
         "
         DROP TABLE IF EXISTS units;
+        DROP TABLE IF EXISTS units_routine;
+        DROP TABLE IF EXISTS units_object;
+        DROP TABLE IF EXISTS symbol_trigrams;
         DROP TABLE IF EXISTS unit_map;
         DROP TABLE IF EXISTS files;
         DROP TABLE IF EXISTS meta;
         DROP TABLE IF EXISTS calls;
         DROP TABLE IF EXISTS symbols;
-        CREATE VIRTUAL TABLE units USING fts5(
-            title, tokens, documentation, body,
-            display UNINDEXED, unit UNINDEXED, source UNINDEXED, object UNINDEXED,
+        CREATE VIRTUAL TABLE units_routine USING fts5(
+            exact_name, title, tokens, documentation, body, source_tag,
+            display UNINDEXED, source UNINDEXED, object UNINDEXED,
             path UNINDEXED, line UNINDEXED,
-            tokenize='unicode61 remove_diacritics 2'
+            tokenize=\"unicode61 remove_diacritics 2 tokenchars '_'\"
         );
-        CREATE TABLE unit_map(path TEXT NOT NULL, rowid_ref INTEGER NOT NULL);
+        CREATE VIRTUAL TABLE units_object USING fts5(
+            exact_name, title, tokens, documentation, body, source_tag,
+            display UNINDEXED, source UNINDEXED, object UNINDEXED,
+            path UNINDEXED, line UNINDEXED,
+            tokenize=\"unicode61 remove_diacritics 2 tokenchars '_'\"
+        );
+        CREATE TABLE unit_map(path TEXT NOT NULL, tbl TEXT NOT NULL, rowid_ref INTEGER NOT NULL);
         CREATE INDEX unit_map_path ON unit_map(path);
         CREATE TABLE files(path TEXT PRIMARY KEY, mtime REAL NOT NULL, kind TEXT NOT NULL);
         CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -214,7 +229,13 @@ pub fn ensure_schema(con: &Connection) -> Result<(), String> {
         );
         CREATE INDEX symbols_name ON symbols(name_low);
         CREATE INDEX symbols_path ON symbols(path);
+        CREATE INDEX symbols_object ON symbols(object_low);
+        CREATE INDEX symbols_obj_name ON symbols(object_low, name_low);
         CREATE INDEX symbols_override ON symbols(override_target_low);
+        CREATE VIRTUAL TABLE symbol_trigrams USING fts5(
+            name, object,
+            tokenize='trigram'
+        );
         CREATE TABLE calls(
             caller_id INTEGER NOT NULL, method_low TEXT NOT NULL,
             qualifier TEXT, qualifier_low TEXT, line INTEGER NOT NULL
@@ -262,6 +283,7 @@ fn prepare_bsl_file(
 
         let documentation = join_lines_capped(&lines[head_from..start_idx], BODY_CAP_CHARS);
         let body = join_lines_capped(&lines[start_idx..end_idx], BODY_CAP_CHARS);
+        let exact_name = rt.name.clone();
         let title = search_tokens([Some(rt.name.as_str())]);
         let tokens = search_tokens([
             Some(rt.name.as_str()),
@@ -269,12 +291,15 @@ fn prepare_bsl_file(
             Some(module.as_str()),
             rt.region.as_deref(),
         ]);
+        let src_tag = source_tag(&src_name);
 
         units.push(FtsUnitRow {
+            exact_name,
             title,
             tokens,
             documentation,
             body,
+            source_tag: src_tag,
             display: rt.name.clone(),
             unit: "routine",
             source: src_name.clone(),
@@ -401,6 +426,7 @@ fn prepare_meta_file(
         }
 
         let (_s, rel) = source_of_path(sources, meta_path);
+        let exact_name = format!("{} {}", card.kind, card.name);
         let title = search_tokens([
             Some(card.kind.as_str()),
             Some(card.name.as_str()),
@@ -409,12 +435,15 @@ fn prepare_meta_file(
         let tokens = search_tokens(tok_refs.iter().map(|o| o.as_deref()));
         let body_joined = parts.join("\n");
         let body = cap_chars(&body_joined, BODY_CAP_CHARS);
+        let src_tag = source_tag(&src.name);
 
         units.push(FtsUnitRow {
+            exact_name,
             title,
             tokens,
             documentation: card.synonym,
             body,
+            source_tag: src_tag,
             display: fqn.to_string(),
             unit: "object",
             source: src.name.clone(),
@@ -435,21 +464,28 @@ fn prepare_meta_file(
 }
 
 fn forget_file(con: &Connection, gone: &str) -> Result<(), String> {
-    let rowids: Vec<i64> = {
+    let entries: Vec<(String, i64)> = {
         let mut st = con
-            .prepare_cached("SELECT rowid_ref FROM unit_map WHERE path=?")
+            .prepare_cached("SELECT tbl, rowid_ref FROM unit_map WHERE path=?")
             .map_err(|e| e.to_string())?;
         let rows = st
-            .query_map([gone], |r| r.get(0))
+            .query_map([gone], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
             .map_err(|e| e.to_string())?;
         rows.flatten().collect()
     };
     {
-        let mut del_u = con
-            .prepare_cached("DELETE FROM units WHERE rowid=?")
+        let mut del_rt = con
+            .prepare_cached("DELETE FROM units_routine WHERE rowid=?")
             .map_err(|e| e.to_string())?;
-        for rid in rowids {
-            del_u.execute([rid]).map_err(|e| e.to_string())?;
+        let mut del_obj = con
+            .prepare_cached("DELETE FROM units_object WHERE rowid=?")
+            .map_err(|e| e.to_string())?;
+        for (tbl, rid) in entries {
+            if tbl == "routine" {
+                del_rt.execute([rid]).map_err(|e| e.to_string())?;
+            } else {
+                del_obj.execute([rid]).map_err(|e| e.to_string())?;
+            }
         }
     }
     con.prepare_cached("DELETE FROM unit_map WHERE path=?")
@@ -461,6 +497,10 @@ fn forget_file(con: &Connection, gone: &str) -> Result<(), String> {
         .execute([gone])
         .map_err(|e| e.to_string())?;
     con.prepare_cached("DELETE FROM calls WHERE caller_id IN (SELECT id FROM symbols WHERE path=?)")
+        .map_err(|e| e.to_string())?
+        .execute([gone])
+        .map_err(|e| e.to_string())?;
+    con.prepare_cached("DELETE FROM symbol_trigrams WHERE rowid IN (SELECT id FROM symbols WHERE path=?)")
         .map_err(|e| e.to_string())?
         .execute([gone])
         .map_err(|e| e.to_string())?;
@@ -480,10 +520,13 @@ fn write_prepared_batch(
     units_written: &mut usize,
 ) -> Result<(), String> {
     let mut sel_map = con
-        .prepare_cached("SELECT rowid_ref FROM unit_map WHERE path=?")
+        .prepare_cached("SELECT tbl, rowid_ref FROM unit_map WHERE path=?")
         .map_err(|e| e.to_string())?;
-    let mut del_unit = con
-        .prepare_cached("DELETE FROM units WHERE rowid=?")
+    let mut del_rt = con
+        .prepare_cached("DELETE FROM units_routine WHERE rowid=?")
+        .map_err(|e| e.to_string())?;
+    let mut del_obj = con
+        .prepare_cached("DELETE FROM units_object WHERE rowid=?")
         .map_err(|e| e.to_string())?;
     let mut del_map = con
         .prepare_cached("DELETE FROM unit_map WHERE path=?")
@@ -491,18 +534,27 @@ fn write_prepared_batch(
     let mut del_calls = con
         .prepare_cached("DELETE FROM calls WHERE caller_id IN (SELECT id FROM symbols WHERE path=?)")
         .map_err(|e| e.to_string())?;
+    let mut del_tri = con
+        .prepare_cached("DELETE FROM symbol_trigrams WHERE rowid IN (SELECT id FROM symbols WHERE path=?)")
+        .map_err(|e| e.to_string())?;
     let mut del_syms = con
         .prepare_cached("DELETE FROM symbols WHERE path=?")
         .map_err(|e| e.to_string())?;
 
-    let mut ins_unit = con
+    let mut ins_rt = con
         .prepare_cached(
-            "INSERT INTO units(title, tokens, documentation, body, display, unit, source, object, path, line) \
-             VALUES(?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO units_routine(exact_name, title, tokens, documentation, body, source_tag, \
+             display, source, object, path, line) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut ins_obj = con
+        .prepare_cached(
+            "INSERT INTO units_object(exact_name, title, tokens, documentation, body, source_tag, \
+             display, source, object, path, line) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
         )
         .map_err(|e| e.to_string())?;
     let mut ins_map = con
-        .prepare_cached("INSERT INTO unit_map(path, rowid_ref) VALUES(?,?)")
+        .prepare_cached("INSERT INTO unit_map(path, tbl, rowid_ref) VALUES(?,?,?)")
         .map_err(|e| e.to_string())?;
     let mut ins_file = con
         .prepare_cached("INSERT OR REPLACE INTO files(path, mtime, kind) VALUES(?,?,?)")
@@ -514,6 +566,9 @@ fn write_prepared_batch(
              VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         )
         .map_err(|e| e.to_string())?;
+    let mut ins_tri = con
+        .prepare_cached("INSERT INTO symbol_trigrams(rowid, name, object) VALUES(?,?,?)")
+        .map_err(|e| e.to_string())?;
     let mut ins_call = con
         .prepare_cached(
             "INSERT INTO calls(caller_id, method_low, qualifier, qualifier_low, line) \
@@ -523,39 +578,63 @@ fn write_prepared_batch(
 
     for pf in batch {
         if !fresh_db && !pf.is_new {
-            let old_ids: Vec<i64> = sel_map
-                .query_map([&pf.key], |r| r.get(0))
+            let old_entries: Vec<(String, i64)> = sel_map
+                .query_map([&pf.key], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
                 .map_err(|e| e.to_string())?
                 .flatten()
                 .collect();
-            for rid in old_ids {
-                del_unit.execute([rid]).map_err(|e| e.to_string())?;
+            for (tbl, rid) in old_entries {
+                if tbl == "routine" {
+                    del_rt.execute([rid]).map_err(|e| e.to_string())?;
+                } else {
+                    del_obj.execute([rid]).map_err(|e| e.to_string())?;
+                }
             }
             del_map.execute([&pf.key]).map_err(|e| e.to_string())?;
             if pf.kind == "bsl" {
                 del_calls.execute([&pf.key]).map_err(|e| e.to_string())?;
+                del_tri.execute([&pf.key]).map_err(|e| e.to_string())?;
                 del_syms.execute([&pf.key]).map_err(|e| e.to_string())?;
             }
         }
 
         for u in &pf.units {
-            ins_unit
-                .execute(params![
-                    u.title,
-                    u.tokens,
-                    u.documentation,
-                    u.body,
-                    u.display,
-                    u.unit,
-                    u.source,
-                    u.object,
-                    u.path,
-                    u.line,
-                ])
-                .map_err(|e| e.to_string())?;
+            if u.unit == "routine" {
+                ins_rt
+                    .execute(params![
+                        u.exact_name,
+                        u.title,
+                        u.tokens,
+                        u.documentation,
+                        u.body,
+                        u.source_tag,
+                        u.display,
+                        u.source,
+                        u.object,
+                        u.path,
+                        u.line,
+                    ])
+                    .map_err(|e| e.to_string())?;
+            } else {
+                ins_obj
+                    .execute(params![
+                        u.exact_name,
+                        u.title,
+                        u.tokens,
+                        u.documentation,
+                        u.body,
+                        u.source_tag,
+                        u.display,
+                        u.source,
+                        u.object,
+                        u.path,
+                        u.line,
+                    ])
+                    .map_err(|e| e.to_string())?;
+            }
             let rowid = con.last_insert_rowid();
             ins_map
-                .execute(params![pf.key, rowid])
+                .execute(params![pf.key, u.unit, rowid])
                 .map_err(|e| e.to_string())?;
             *units_written += 1;
         }
@@ -584,6 +663,9 @@ fn write_prepared_batch(
                 ])
                 .map_err(|e| e.to_string())?;
             let caller_id = con.last_insert_rowid();
+            ins_tri
+                .execute(params![caller_id, sym.name, sym.object])
+                .map_err(|e| e.to_string())?;
             for c in &sym.calls {
                 ins_call
                     .execute(params![

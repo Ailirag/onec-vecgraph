@@ -289,6 +289,10 @@ class Workspace:
                     "Укажите module=<имя>."
                 )
 
+        if module:
+            from . import text_search as _ts
+            module = _ts.normalize_module_name(module)
+
         if module.startswith("Form:"):
             form = module[len("Form:") :]
             p = self.form_module_path(src, obj_dir, form)
@@ -300,6 +304,10 @@ class Workspace:
         p = self._module_file(src, obj_dir, stem)
         if p:
             return p, ""
+        # Accept bare form name without literal `Form:` prefix (e.g. `module="ФормаДокумента"`).
+        fp = self.form_module_path(src, obj_dir, stem)
+        if fp:
+            return fp, ""
         # CommonForm has no object module: its code is the form module in the object dir.
         if kind == "CommonForm":
             p = self.form_module_path(src, obj_dir.parent, obj_dir.name, common_form_dir=obj_dir)

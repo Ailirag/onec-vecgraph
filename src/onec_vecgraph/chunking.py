@@ -17,23 +17,29 @@ from typing import Any
 
 from ._native import native as _native
 
-# Identifier splitting for full-text: 1C identifiers are CamelCase / ВерхнийРегистр and
-# dotted (ОбщийМодуль.Метод). The standard FTS analyzer does NOT split sub-words, so a
-# query like "Продажи" would miss "ПродажиТоваров". We pre-split identifiers into tokens
-# and index them alongside the human text (and tokenize queries the same way).
-_NONWORD = re.compile(r"[^0-9A-Za-zА-Яа-яЁё]+")
-_CAMEL = re.compile(r"(?<=[a-zа-яё0-9])(?=[A-ZА-ЯЁ])")
+# Identifier splitting for full-text: 1C identifiers are CamelCase / ВерхнийРегистр, often
+# underscore-prefixed (ДИТ_ЦенаБезДоставки) and dotted (ОбщийМодуль.Метод). We emit three
+# layers in order: (1) the full underscore identifier intact (for exact_name / tokenchars '_'),
+# (2) underscore-delimited segments (so ЦенаБезДоставки matches ДИТ_ЦенаБезДоставки), and
+# (3) CamelCase + acronym sub-words (НДСРасчет -> НДС Расчет).
+_NONIDENT = re.compile(r"[^0-9A-Za-zА-Яа-яЁё_]+")
+_CAMEL = re.compile(
+    r"(?<=[a-zа-яё0-9])(?=[A-ZА-ЯЁ])|(?<=[A-ZА-ЯЁ])(?=[A-ZА-ЯЁ][a-zа-яё])"
+)
+_ALNUM = re.compile(r"[0-9A-Za-zА-Яа-яЁё]")
 
 
 def search_tokens(*sources: str | None) -> str:
-    """Split identifiers into sub-word tokens (ПродажиТоваров → Продажи Товаров), keeping the
-    originals; case-insensitively de-duplicated, order preserved. Shared by indexing + query."""
+    """Split identifiers into 3-level tokens (full with `_` -> `_` segments -> CamelCase/acronyms),
+    case-insensitively de-duplicated, order preserved. Shared by Python & Rust indexing + query."""
     if (mod := _native()) is not None:
         return mod.search_tokens([s for s in sources])
     out: list[str] = []
     seen: set[str] = set()
 
     def _add(tok: str) -> None:
+        if not tok or not _ALNUM.search(tok):
+            return
         low = tok.lower()
         if low and low not in seen:
             seen.add(low)
@@ -42,12 +48,17 @@ def search_tokens(*sources: str | None) -> str:
     for src in sources:
         if not src:
             continue
-        for part in _NONWORD.split(src):
-            if not part:
+        for ident in _NONIDENT.split(src):
+            if not ident or not _ALNUM.search(ident):
                 continue
-            _add(part)
-            for sub in _CAMEL.sub(" ", part).split():
-                _add(sub)
+            _add(ident)
+            parts = ident.split("_") if "_" in ident else (ident,)
+            for part in parts:
+                if not part:
+                    continue
+                _add(part)
+                for sub in _CAMEL.sub(" ", part).split():
+                    _add(sub)
     return " ".join(out)
 
 KIND_RU = {

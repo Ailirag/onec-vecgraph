@@ -940,10 +940,15 @@ def _merge_object_copies(parsed: list[tuple[str, MetaObject]]) -> tuple[MetaObje
 
 def _resolve_module(ws: Workspace, kind: str, name: str, module: str, source: str,
                     routine: str = ""):
-    """Resolve object+module extension-first; with `routine` prefer the source declaring it.
+    """Resolve object+module extension-first; with `routine` search all modules across sources.
 
-    Adopted objects exist in several sources — the extension's module holds only its own
-    hooks, so a base routine must fall through to the base module instead of erroring."""
+    Adopted objects exist in several sources — an extension may have zero `.bsl` modules or only
+    its own hooks, so with `routine` and empty `module` we scan every available module across all
+    matching sources (extensions first, then base) instead of stopping on an empty extension."""
+    from . import text_search as _ts
+
+    if kind:
+        kind = _ts.KIND_ALIASES.get(kind.strip().lower(), kind.strip())
     if err := _kind_ok(kind):
         return None, None, None, _err(err)
     if kind == "Configuration":
@@ -953,7 +958,7 @@ def _resolve_module(ws: Workspace, kind: str, name: str, module: str, source: st
         srcs, serr = ws.resolve_sources(source)
         if serr:
             return None, None, None, _err(serr)
-        stem = module or name or "ManagedApplicationModule"
+        stem = _ts.normalize_module_name(module) or name or "ManagedApplicationModule"
         best: tuple[int, object, Path] | None = None
         for s in srcs:
             cand = s.files_root / "Configuration" / f"{stem}.bsl"
@@ -969,6 +974,30 @@ def _resolve_module(ws: Workspace, kind: str, name: str, module: str, source: st
     cands, err2 = ws.find_objects(kind, name, source)
     if err2:
         return None, None, None, _err(err2)
+
+    # When `routine` is known and `module` is omitted, search ALL modules of this object across
+    # all sources (extensions -> base) rather than failing on an empty/multi-module extension.
+    if routine and not module:
+        checked_mods: list[str] = []
+        for src, ref in cands:
+            obj_name = ref[0].partition(".")[2]
+            for mod_name in ws.available_modules(src, ref[2]):
+                p, _m = ws.module_path(src, kind, obj_name, mod_name)
+                if p is None:
+                    continue
+                checked_mods.append(f"{src.name}:{mod_name}")
+                if code_intel.find_in_module(p, routine):
+                    return ws, src, p, None
+        if checked_mods:
+            return None, None, None, _err(
+                f"Рутина '{routine}' не найдена у {kind}.{name} ни в одном модуле "
+                f"(проверены: {', '.join(checked_mods[:20])}). "
+                "Используйте find_routine(routine_name=..., substring=True)."
+            )
+        return None, None, None, _err(
+            f"У {kind}.{name} нет модулей (.bsl) ни в одном из найденных источников."
+        )
+
     first_msg: str | None = None
     with_module = []
     for src, ref in cands:
@@ -1038,26 +1067,50 @@ def read_module(kind: str, name: str, module: str = "Module", start_line: int = 
 
 @_tool
 def read_routine(kind: str = "", name: str = "", routine_name: str = "", module: str = "",
-                 source: str = "", workspace: str = "") -> dict:
+                 source: str = "", offset_lines: int = 0, max_lines: int = 0,
+                 workspace: str = "") -> dict:
     """Тело одной процедуры/функции по имени (для заимствованных объектов рутина ищется по
-    источникам: расширения, затем база).
+    всем модулям и источникам: расширения, затем база).
 
-    Достаточно одного routine_name — объект и модуль находятся сами (по индексу символов;
-    без индекса — поиском объявления). kind+name+module указывают, только если нужно снять
-    неоднозначность одноимённых рутин; при неоднозначности ответ перечислит кандидатов.
+    Достаточно одного routine_name (в т.ч. `Объект.Метод`, `Документ.Объект.Метод` или
+    `Объект.ФормаДокумента.Метод`) — объект и модуль находятся сами. kind+name+module указывают,
+    только если нужно снять неоднозначность одноимённых рутин.
 
-    module оставляй пустым: он подбирается сам (у Report/DataProcessor модуль называется
-    ObjectModule, а не Module — угадывать не надо). Если модулей несколько и среди них нет
-    Module, ответ их перечислит. Прочитанный модуль всегда назван в поле module ответа."""
+    module можно оставлять пустым: нужный модуль найдётся сам по имени рутины. Для форм
+    принимаются `Form:Имя`, `Форма.Имя` и просто `ИмяФормы`.
+    Для крупных процедур поддерживается построчная пагинация: `offset_lines` и `max_lines`."""
+    from . import text_search as _ts
+
     if not routine_name:
         return _err("read_routine требует routine_name=<имя процедуры/функции>; "
                     "kind/name/module необязательны (объект находится сам).")
+    if offset_lines < 0 or max_lines < 0:
+        return _err("offset_lines и max_lines должны быть >= 0.")
     ws0 = _ws(workspace)
+    object_hint = ""
+    if "." in routine_name and not (kind and name):
+        qsym = _ts.parse_qualified_symbol(routine_name)
+        if qsym is not None and qsym.qualified:
+            routine_name = qsym.routine
+            if qsym.kind and not kind:
+                kind = qsym.kind
+            if qsym.obj:
+                if kind and not name:
+                    name = qsym.obj
+                elif not name:
+                    object_hint = qsym.obj
+            if qsym.module and not module:
+                module = qsym.module
+    if kind:
+        kind = _ts.KIND_ALIASES.get(kind.strip().lower(), kind.strip())
     if not (kind and name):
-        found, ferr = _locate_routine(ws0, routine_name, source)
+        found, ferr = _locate_routine(ws0, routine_name, source,
+                                      object_hint=object_hint, kind=kind, module_hint=module)
         if ferr:
             return ferr
-        kind, name, module = found
+        kind, name, found_mod = found
+        if not module:
+            module = found_mod
     ws, src, path, err = _resolve_module(ws0, kind, name, module, source,
                                          routine=routine_name)
     if err:
@@ -1066,6 +1119,22 @@ def read_routine(kind: str = "", name: str = "", routine_name: str = "", module:
     if rt is None:
         avail = ", ".join(r.name for r in code_intel.routines_of(path)[:25])
         return _err(f"Рутина '{routine_name}' не найдена. Есть: {avail}")
+    full_body = code_intel.routine_body(path, rt)
+    body_lines = full_body.splitlines()
+    total_lines = len(body_lines)
+    if offset_lines > 0 or max_lines > 0:
+        start = min(offset_lines, total_lines)
+        end = min(total_lines, start + max_lines) if max_lines > 0 else total_lines
+        body_text = "\n".join(body_lines[start:end])
+        page_meta = {
+            "total_lines": total_lines,
+            "offset_lines": start,
+            "returned_lines": max(0, end - start),
+            "truncated": end < total_lines,
+        }
+    else:
+        body_text = full_body
+        page_meta = {"total_lines": total_lines}
     return {
         "source": src.name,
         "object": f"{kind}.{name}",
@@ -1074,7 +1143,8 @@ def read_routine(kind: str = "", name: str = "", routine_name: str = "", module:
         "module": path.stem,
         "path": ws.source_of_path(path)[1],
         **code_intel.routine_row(path, rt),
-        "text": code_intel.routine_body(path, rt),
+        **page_meta,
+        "text": body_text,
     }
 
 
@@ -1234,18 +1304,29 @@ def bsl_sql(sql: str = "", max_rows: int = 200, workspace: str = "") -> dict:
     return fts.sql_query(_ws(workspace), sql, max_rows=max_rows)
 
 
-def _locate_routine(ws: Workspace, routine_name: str, source: str = "") -> tuple:
+def _locate_routine(ws: Workspace, routine_name: str, source: str = "", *,
+                    object_hint: str = "", kind: str = "", module_hint: str = "") -> tuple:
     """(kind, name, module) объекта, где объявлена рутина — чтобы вызывающему не требовалось
     знать kind/name заранее (в пилоте это была частая причина отказов инструмента).
 
     Неоднозначность не угадываем: если объявлений несколько в разных объектах, возвращаем
     ошибку со списком кандидатов, чтобы агент уточнил одним следующим вызовом."""
-    decl = code_intel.find_declarations(ws, routine_name, max_results=10, source=source)
+    decl = code_intel.find_declarations(
+        ws, routine_name, max_results=10, source=source,
+        object_hint=object_hint, kind=kind,
+    )
     rows = decl.get("declarations", [])
+    if module_hint:
+        ml = module_hint.lower()
+        narrowed = [r for r in rows if str(r.get("module") or "").lower() == ml]
+        if narrowed:
+            rows = narrowed
     if not rows:
+        sugg = decl.get("did_you_mean") or []
+        hint = f" Похожие: {', '.join(sugg)}." if sugg else ""
         return None, _err(
-            f"Рутина '{routine_name}' не найдена ни в одном источнике. "
-            "Проверьте имя (find_routine покажет объявления по подстроке имени).")
+            f"Рутина '{routine_name}' не найдена ни в одном источнике.{hint} "
+            "Проверьте имя (find_routine с substring=True покажет объявления по подстроке имени).")
     uniq = {(r.get("object"), r.get("module")) for r in rows}
     if len(uniq) > 1:
         listed = "; ".join(f"{o} ▸ {m}" for o, m in sorted(uniq, key=lambda x: str(x)))
@@ -1253,8 +1334,8 @@ def _locate_routine(ws: Workspace, routine_name: str, source: str = "") -> tuple
             f"Рутина '{routine_name}' объявлена в нескольких местах: {listed}. "
             "Уточните kind+name (+module).")
     obj, module = next(iter(uniq))
-    kind, _, name = str(obj).partition(".")
-    return (kind, name, module or "Module"), None
+    kind_out, _, name_out = str(obj).partition(".")
+    return (kind_out, name_out, module or "Module"), None
 
 
 @_tool
